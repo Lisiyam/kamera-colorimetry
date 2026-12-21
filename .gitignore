@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Hasil foto & log capture lokal (jangan ikut ter-commit)
+captures/
+
+# Repo firmware ESP32-S3 (memiliki repositori git terpisah)
+TCS34725_pH Meter/

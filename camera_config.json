@@ -6,6 +6,7 @@
   "capture_format": "jpg",
   "save_dng_with_photo": false,
   "save_metadata_json": true,
+  "save_capture_csv": true,
   "jpeg_quality": 95,
   "stream_jpeg_quality": 80,
   "framerate": 30.0,

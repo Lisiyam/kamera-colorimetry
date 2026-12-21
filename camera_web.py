@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Web Control Panel untuk Kamera CSI Raspberry Pi 5.
+"""Web Control Panel untuk Kamera CSI Raspberry Pi 5 + Dual-Mode ESP32-S3.
 
 Menjalankan live streaming MJPEG + kontrol konfigurasi kamera + take foto
-langsung melalui browser (dari Raspberry Pi maupun laptop/HP di jaringan WiFi
-yang sama) tanpa perlu install Flask atau library web tambahan.
+langsung melalui browser, sekaligus mendukung integrasi dual-mode dari ESP32-S3:
+  - Opsi 2 (HTTP Lokal via WiFi): POST /api/capture dengan JSON sensor_data
+  - Opsi 3 (USB Serial Offline) : listener otomatis protokol @@CAM_CAPTURE:<json>
+Keduanya berbagi deduplikasi ID sehingga tidak terjadi foto ganda bila aktif bersamaan.
 
 Contoh penggunaan:
     python3 camera_web.py
-    python3 camera_web.py --port 8000 --camera 0
-    python3 camera_web.py --mock   # Mode simulasi tanpa kamera fisik
+    python3 camera_web.py --port 8000 --camera 0 --serial auto
+    python3 camera_web.py --serial /dev/ttyUSB0 --baud 115200
+    python3 camera_web.py --serial off     # Hanya HTTP API tanpa USB Serial
+    python3 camera_web.py --mock           # Mode simulasi tanpa kamera fisik
 """
 
 from __future__ import annotations
@@ -21,9 +25,10 @@ import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from camera_controller import CameraConfig, CameraController
+from esp32_bridge import CaptureCoordinator, Esp32SerialBridge
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
@@ -364,6 +369,71 @@ HTML_PAGE = r"""<!DOCTYPE html>
       font-weight: 600;
     }
     .photo-actions a:hover { border-color: var(--accent); }
+    .esp-card {
+      margin-top: 16px;
+      padding: 14px;
+    }
+    .esp-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .esp-head h2 {
+      margin: 0;
+      font-size: 0.95rem;
+    }
+    .pill {
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: var(--muted);
+    }
+    .pill.ok {
+      background: #14532d;
+      color: #bbf7d0;
+      border-color: #16a34a;
+    }
+    .pill.warn {
+      background: #451a03;
+      color: #fde68a;
+      border-color: #d97706;
+    }
+    .esp-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 8px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 0.8rem;
+    }
+    .esp-foot {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 10px;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    .photo-tag {
+      display: inline-block;
+      font-size: 0.68rem;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: #0c4a6e;
+      color: #bae6fd;
+      width: fit-content;
+    }
     #toast {
       position: fixed;
       right: 18px;
@@ -424,6 +494,28 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
       </div>
 
+      <div class="card esp-card">
+        <div class="esp-head">
+          <h2>Integrasi ESP32-S3 (Dual-Mode: HTTP + USB Serial)</h2>
+          <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+            <span id="espUsbBadge" class="pill">USB: memuat...</span>
+            <span id="espStatsBadge" class="pill">HTTP 0 | USB 0 | Dedup 0</span>
+          </div>
+        </div>
+        <div class="esp-grid">
+          <div class="tele-item"><span>ID Pengukuran</span><strong id="eId">-</strong></div>
+          <div class="tele-item"><span>Estimasi pH</span><strong id="ePh">-</strong></div>
+          <div class="tele-item"><span>Status Membran</span><strong id="eStatus">-</strong></div>
+          <div class="tele-item"><span>RGB TCS34725</span><strong id="eRgb">-</strong></div>
+          <div class="tele-item"><span>NH3 / H2S (ADC)</span><strong id="eGas">-</strong></div>
+          <div class="tele-item"><span>Suhu / RH</span><strong id="eEnv">-</strong></div>
+        </div>
+        <div class="esp-foot">
+          <span id="espLastInfo">Endpoint HTTP: POST /api/capture | Menunggu trigger dari ESP32-S3...</span>
+          <a id="btnDownloadCsv" href="/captures/capture_log.csv" download="capture_log.csv" style="display:none; color:var(--accent); font-weight:600; text-decoration:none;">Download capture_log.csv</a>
+        </div>
+      </div>
+
       <div class="card gallery-card">
         <div class="gallery-header">
           <h2>Foto Terbaru (<span id="photoCount">0</span>)</h2>
@@ -455,6 +547,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <label class="checkbox-row">
             <input type="checkbox" id="saveMetadataJson" />
             Simpan metadata foto (.json)
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="saveCaptureCsv" />
+            Catat log foto &amp; sensor (capture_log.csv)
           </label>
           <div class="field">
             <div class="field-head">
@@ -697,6 +793,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       $("stillFullSensor").checked = cfg.still_use_full_sensor;
       $("saveDngWithPhoto").checked = cfg.save_dng_with_photo;
       $("saveMetadataJson").checked = cfg.save_metadata_json;
+      $("saveCaptureCsv").checked = cfg.save_capture_csv !== false;
       $("jpegQuality").value = cfg.jpeg_quality;
       $("jpegQualityVal").textContent = cfg.jpeg_quality;
       $("filenamePrefix").value = cfg.filename_prefix;
@@ -779,6 +876,54 @@ HTML_PAGE = r"""<!DOCTYPE html>
       });
     }
 
+    let lastKnownTotalCaptures = -1;
+
+    function updateEspPanel(esp) {
+      if (!esp) return;
+      const usb = esp.serial || {};
+      const badge = $("espUsbBadge");
+      badge.className = "pill";
+      if (!usb.enabled) {
+        badge.textContent = "USB: Nonaktif";
+      } else if (!usb.pyserial_available) {
+        badge.textContent = "USB: pyserial belum terpasang";
+        badge.classList.add("warn");
+      } else if (usb.connected) {
+        badge.textContent = `USB Terhubung (${usb.port})`;
+        badge.classList.add("ok");
+      } else {
+        badge.textContent = `USB Menunggu (${usb.port_spec})`;
+        badge.classList.add("warn");
+      }
+
+      const st = esp.stats || {};
+      $("espStatsBadge").textContent = `HTTP ${st.http || 0} | USB ${st.serial || 0} | Dedup ${st.dedup_skipped || 0}`;
+
+      const sd = esp.last_sensor_data;
+      if (sd) {
+        $("eId").textContent = sd.id || "-";
+        $("ePh").textContent = sd.pH != null ? Number(sd.pH).toFixed(2) : "-";
+        $("eStatus").textContent = sd.status || "-";
+        $("eRgb").textContent = sd.R != null ? `${sd.R}, ${sd.G}, ${sd.B}` : "-";
+        $("eGas").textContent = sd.nh3_adc != null ? `${sd.nh3_adc} / ${sd.h2s_adc}` : "-";
+        $("eEnv").textContent = sd.temp_c != null ? `${sd.temp_c}°C / ${sd.rh_pct}%` : "-";
+      }
+
+      const cap = esp.last_capture;
+      if (cap && cap.filename) {
+        $("espLastInfo").textContent = `Foto terakhir [${esp.last_trigger_source || "-"}]: ${cap.filename}`;
+      }
+      $("btnDownloadCsv").style.display = esp.has_csv ? "inline" : "none";
+
+      // Otomatis refresh galeri bila ESP32 baru memicu pengambilan foto
+      if (typeof st.total === "number") {
+        if (lastKnownTotalCaptures >= 0 && st.total > lastKnownTotalCaptures) {
+          refreshGallery();
+        }
+        lastKnownTotalCaptures = st.total;
+      }
+    }
+
     async function refreshStatus(hydrate = false) {
       try {
         const data = await api("/api/status");
@@ -797,6 +942,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           $("roiReadout").textContent =
             `ROI Tengah: RGB(${l.roi.rgb.join(", ")}) | HEX ${l.roi.hex} | HSV(${l.roi.hsv[0]}°, ${l.roi.hsv[1]}%, ${l.roi.hsv[2]}%)`;
         }
+        if (data.esp32) updateEspPanel(data.esp32);
       } catch (e) {
         // Abaikan error polling sementara saat kamera reconfigure
       }
@@ -821,10 +967,24 @@ HTML_PAGE = r"""<!DOCTYPE html>
             p.ext === "dng"
               ? `<div style="color:#fbbf24; font-weight:700;">RAW DNG</div>`
               : `<img src="${url}" loading="lazy" alt="${p.filename}" />`;
+          const tagParts = [];
+          if (p.sensor_summary && p.sensor_summary.pH != null) {
+            tagParts.push(`pH ${Number(p.sensor_summary.pH).toFixed(2)}`);
+          }
+          if (p.sensor_summary && p.sensor_summary.status) {
+            tagParts.push(p.sensor_summary.status);
+          }
+          if (p.trigger_source) {
+            tagParts.push(p.trigger_source);
+          }
+          const tagHtml = tagParts.length
+            ? `<div class="photo-tag">${tagParts.join(" &bull; ")}</div>`
+            : "";
           item.innerHTML = `
             <div class="photo-thumb">${thumbHtml}</div>
             <div class="photo-meta">
               <div class="photo-name">${p.filename}</div>
+              ${tagHtml}
               <div class="photo-sub">${fmtBytes(p.size_bytes)} &bull; ${p.modified}</div>
               <div class="photo-actions">
                 <a href="${url}" download="${p.filename}">Download</a>
@@ -857,7 +1017,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       btn.disabled = true;
       btn.textContent = "Mengambil foto...";
       try {
-        const res = await api("/api/capture", { method: "POST", body: "{}" });
+        const res = await api("/api/capture", { method: "POST", body: JSON.stringify({ source: "web" }) });
         const info = res.capture;
         const resTxt = info.resolution ? `${info.resolution[0]}x${info.resolution[1]}` : "";
         $("lastCaptureInfo").textContent = `Tersimpan: ${info.filename} (${resTxt}, ${fmtBytes(info.size_bytes)})`;
@@ -875,6 +1035,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     bindCheck("stillFullSensor", "still_use_full_sensor");
     bindCheck("saveDngWithPhoto", "save_dng_with_photo");
     bindCheck("saveMetadataJson", "save_metadata_json");
+    bindCheck("saveCaptureCsv", "save_capture_csv");
     bindCheck("hflip", "hflip");
     bindCheck("vflip", "vflip");
     bindCheck("aeEnable", "ae_enable");
@@ -985,7 +1146,13 @@ def get_local_ip() -> str:
         return "127.0.0.1"
 
 
-def make_handler(controller: CameraController) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    controller: CameraController,
+    coordinator: Optional[CaptureCoordinator] = None,
+    serial_bridge: Optional[Esp32SerialBridge] = None,
+) -> type[BaseHTTPRequestHandler]:
+    active_coordinator = coordinator or CaptureCoordinator(controller)
+
     class CameraRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -1029,7 +1196,25 @@ def make_handler(controller: CameraController) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/status":
-                self._send_json(controller.get_live_status())
+                status_payload = controller.get_live_status()
+                esp_summary = active_coordinator.get_summary()
+                esp_summary["serial"] = (
+                    serial_bridge.get_status(include_logs=False)
+                    if serial_bridge is not None
+                    else {"enabled": False, "connected": False}
+                )
+                status_payload["esp32"] = esp_summary
+                self._send_json(status_payload)
+                return
+
+            if path == "/api/esp32":
+                esp_detail = active_coordinator.get_summary()
+                esp_detail["serial"] = (
+                    serial_bridge.get_status(include_logs=True)
+                    if serial_bridge is not None
+                    else {"enabled": False, "connected": False, "recent_logs": []}
+                )
+                self._send_json(esp_detail)
                 return
 
             if path == "/api/photos":
@@ -1064,14 +1249,46 @@ def make_handler(controller: CameraController) -> type[BaseHTTPRequestHandler]:
                     return
 
                 if path == "/api/capture":
-                    result = controller.take_photo(
+                    sensor_data = (
+                        body.get("sensor_data")
+                        if isinstance(body.get("sensor_data"), dict)
+                        else None
+                    )
+                    default_src = "http" if (sensor_data or body.get("entry_id")) else "web"
+                    result, deduplicated = active_coordinator.trigger_capture(
                         filename=body.get("filename"),
                         fmt=body.get("format"),
                         use_full_res=body.get("use_full_res"),
                         save_dng=body.get("save_dng"),
                         save_metadata=body.get("save_metadata"),
+                        sensor_data=sensor_data,
+                        entry_id=body.get("entry_id"),
+                        source=body.get("source") or default_src,
                     )
-                    self._send_json({"ok": True, "capture": result})
+                    self._send_json(
+                        {"ok": True, "deduplicated": deduplicated, "capture": result}
+                    )
+                    return
+
+                if path == "/api/esp32/cmd":
+                    if serial_bridge is None or not serial_bridge.enabled:
+                        self._send_json(
+                            {"error": "USB Serial bridge tidak aktif"},
+                            HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    cmd = str(body.get("cmd", "")).strip()
+                    if not cmd:
+                        self._send_json({"error": "Field 'cmd' kosong"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    sent = serial_bridge.send_command(cmd)
+                    if sent:
+                        self._send_json({"ok": True, "cmd": cmd})
+                    else:
+                        self._send_json(
+                            {"error": "ESP32 tidak terhubung di USB Serial"},
+                            HTTPStatus.SERVICE_UNAVAILABLE,
+                        )
                     return
 
                 if path == "/api/lock-ae-awb":
@@ -1150,6 +1367,17 @@ def parse_args() -> argparse.Namespace:
         help="Path file konfigurasi JSON (default: camera_config.json)",
     )
     parser.add_argument(
+        "--serial",
+        default="auto",
+        help="Port USB Serial ESP32-S3: 'auto', path mis. '/dev/ttyUSB0'/'COM3', atau 'off' (default: auto)",
+    )
+    parser.add_argument(
+        "--baud",
+        type=int,
+        default=115200,
+        help="Baudrate USB Serial ESP32-S3 (default: 115200)",
+    )
+    parser.add_argument(
         "--mock",
         action="store_true",
         help="Jalankan mode simulasi tanpa kamera fisik (untuk testing)",
@@ -1166,24 +1394,33 @@ def main() -> None:
     controller = CameraController(config=cfg, config_path=args.config, mock=args.mock)
     controller.start(start_grabber=True)
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(controller))
+    coordinator = CaptureCoordinator(controller)
+    serial_bridge = Esp32SerialBridge(coordinator, port=args.serial, baudrate=args.baud)
+    serial_bridge.start()
+
+    server = ThreadingHTTPServer(
+        (args.host, args.port), make_handler(controller, coordinator, serial_bridge)
+    )
     server.daemon_threads = True
 
     local_ip = get_local_ip()
-    print("=" * 60)
-    print("  Raspberry Pi 5 Camera Web Control Panel AKTIF")
+    print("=" * 64)
+    print("  Raspberry Pi 5 Camera Web Control Panel AKTIF (Dual-Mode)")
     print(f"  Sensor     : {controller.camera_info['model']}")
     print(f"  Lokal Pi   : http://localhost:{args.port}")
     print(f"  Jaringan   : http://{local_ip}:{args.port}")
+    print(f"  HTTP API   : POST http://{local_ip}:{args.port}/api/capture")
+    print(f"  USB Serial : {args.serial} @ {args.baud} baud")
     print(f"  Folder Foto: {Path(controller.config.output_dir).resolve()}")
     print("  Tekan Ctrl+C untuk berhenti.")
-    print("=" * 60)
+    print("=" * 64)
 
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nMenghentikan server kamera...")
     finally:
+        serial_bridge.stop()
         server.server_close()
         controller.stop()
         print("Kamera ditutup dengan aman.")

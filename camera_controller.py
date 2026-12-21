@@ -13,6 +13,7 @@ HBV-Raspberry OV5647 5MP / IMX219 8MP wide-angle) dengan:
 from __future__ import annotations
 
 import copy
+import csv
 import io
 import json
 import math
@@ -76,6 +77,38 @@ AWB_MODES = (
 
 CAPTURE_FORMATS = ("jpg", "png", "dng")
 
+KNOWN_CAPTURE_SUFFIXES = (".jpg", ".jpeg", ".png", ".dng", ".json")
+
+CAPTURE_CSV_COLUMNS = (
+    "timestamp",
+    "trigger_source",
+    "entry_id",
+    "filename",
+    "metadata_file",
+    "resolution",
+    "pH",
+    "status",
+    "cand",
+    "conf",
+    "R",
+    "G",
+    "B",
+    "rawR",
+    "rawG",
+    "rawB",
+    "rawC",
+    "nh3_adc",
+    "h2s_adc",
+    "nh3_mV",
+    "h2s_mV",
+    "nh3_ratio",
+    "h2s_ratio",
+    "temp_c",
+    "rh_pct",
+    "pressure_hpa",
+    "saturated",
+)
+
 # Field yang membutuhkan stop -> configure -> start saat diubah
 RECONFIGURE_FIELDS = frozenset({"preview_size", "hflip", "vflip"})
 
@@ -109,6 +142,19 @@ def _sanitize_prefix(prefix: str) -> str:
     return cleaned or "photo"
 
 
+def _sanitize_stem(filename: str) -> str:
+    """Bersihkan nama file (hilangkan ekstensi dikenal, ganti titik desimal jadi '_')."""
+    name = Path(str(filename).strip()).name
+    lower = name.lower()
+    for suffix in KNOWN_CAPTURE_SUFFIXES:
+        if lower.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    name = name.replace(".", "_")
+    cleaned = "".join(ch for ch in name if ch.isalnum() or ch in ("-", "_"))
+    return cleaned.strip("_-")
+
+
 def _parse_size(value: Any, fallback: Tuple[int, int]) -> List[int]:
     if isinstance(value, str) and "x" in value.lower():
         parts = value.lower().split("x", 1)
@@ -139,6 +185,7 @@ class CameraConfig:
     capture_format: str = "jpg"
     save_dng_with_photo: bool = False
     save_metadata_json: bool = True
+    save_capture_csv: bool = True
     jpeg_quality: int = 95
     stream_jpeg_quality: int = 80
     framerate: float = 30.0
@@ -178,6 +225,7 @@ class CameraConfig:
 
         self.save_dng_with_photo = bool(self.save_dng_with_photo)
         self.save_metadata_json = bool(self.save_metadata_json)
+        self.save_capture_csv = bool(self.save_capture_csv)
         self.jpeg_quality = int(_clamp(int(self.jpeg_quality), 10, 100))
         self.stream_jpeg_quality = int(_clamp(int(self.stream_jpeg_quality), 20, 95))
         self.framerate = round(_clamp(float(self.framerate), 1.0, 90.0), 2)
@@ -976,6 +1024,8 @@ class CameraController:
         use_full_res: Optional[bool] = None,
         save_dng: Optional[bool] = None,
         save_metadata: Optional[bool] = None,
+        sensor_data: Optional[Dict[str, Any]] = None,
+        trigger_source: str = "manual",
     ) -> Dict[str, Any]:
         """Ambil foto (JPG / PNG / DNG RAW) dengan semua konfigurasi aktif."""
         with self._lock:
@@ -999,14 +1049,19 @@ class CameraController:
             out_dir = Path(cfg.output_dir)
             out_dir.mkdir(parents=True, exist_ok=True)
 
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+            now_dt = datetime.now()
+            iso_ts = now_dt.isoformat(timespec="milliseconds")
+            ts = now_dt.strftime("%Y%m%d_%H%M%S_%f")[:-3]
             if filename:
-                safe_stem = Path(filename).stem
+                safe_stem = _sanitize_stem(filename) or f"{cfg.filename_prefix}_{ts}"
             else:
                 safe_stem = f"{cfg.filename_prefix}_{ts}"
 
             saved_files: List[str] = []
             primary_path = out_dir / f"{safe_stem}.{target_fmt}"
+            if primary_path.exists():
+                safe_stem = f"{safe_stem}_{ts}"
+                primary_path = out_dir / f"{safe_stem}.{target_fmt}"
             shot_meta: Dict[str, Any] = {}
             captured_size: List[int] = list(cfg.preview_size)
 
@@ -1080,10 +1135,16 @@ class CameraController:
                         request.release()
 
             meta_file_name: Optional[str] = None
+            entry_id = (
+                str(sensor_data.get("id"))
+                if isinstance(sensor_data, dict) and sensor_data.get("id") is not None
+                else None
+            )
             if want_meta:
                 meta_path = out_dir / f"{safe_stem}.json"
-                meta_payload = {
-                    "timestamp": datetime.now().isoformat(timespec="milliseconds"),
+                meta_payload: Dict[str, Any] = {
+                    "timestamp": iso_ts,
+                    "trigger_source": trigger_source,
                     "files": saved_files,
                     "resolution": captured_size,
                     "camera_info": self.camera_info,
@@ -1094,13 +1155,27 @@ class CameraController:
                         if isinstance(v, (int, float, str, bool, list, tuple))
                     },
                 }
+                if sensor_data is not None:
+                    meta_payload["sensor_data"] = sensor_data
                 with meta_path.open("w", encoding="utf-8") as fh:
                     json.dump(meta_payload, fh, indent=2)
                     fh.write("\n")
                 meta_file_name = meta_path.name
 
+            if cfg.save_capture_csv:
+                self._append_capture_csv(
+                    out_dir=out_dir,
+                    iso_ts=iso_ts,
+                    trigger_source=trigger_source,
+                    entry_id=entry_id,
+                    filename=primary_path.name,
+                    metadata_file=meta_file_name,
+                    resolution=captured_size,
+                    sensor_data=sensor_data,
+                )
+
             file_size = primary_path.stat().st_size if primary_path.exists() else 0
-            return {
+            result: Dict[str, Any] = {
                 "filename": primary_path.name,
                 "path": str(primary_path.resolve()),
                 "files": saved_files,
@@ -1108,7 +1183,75 @@ class CameraController:
                 "resolution": captured_size,
                 "size_bytes": file_size,
                 "timestamp": ts,
+                "iso_timestamp": iso_ts,
+                "trigger_source": trigger_source,
             }
+            if entry_id is not None:
+                result["entry_id"] = entry_id
+            if sensor_data is not None:
+                result["sensor_data"] = sensor_data
+            return result
+
+    def _append_capture_csv(
+        self,
+        out_dir: Path,
+        iso_ts: str,
+        trigger_source: str,
+        entry_id: Optional[str],
+        filename: str,
+        metadata_file: Optional[str],
+        resolution: List[int],
+        sensor_data: Optional[Dict[str, Any]],
+    ) -> None:
+        """Catat pasangan foto + data sensor ESP32 ke captures/capture_log.csv."""
+        csv_path = out_dir / "capture_log.csv"
+        write_header = not csv_path.exists() or csv_path.stat().st_size == 0
+        sd = sensor_data if isinstance(sensor_data, dict) else {}
+
+        def _val(key: str) -> Any:
+            v = sd.get(key)
+            return "" if v is None else v
+
+        row = {
+            "timestamp": iso_ts,
+            "trigger_source": trigger_source,
+            "entry_id": entry_id or "",
+            "filename": filename,
+            "metadata_file": metadata_file or "",
+            "resolution": f"{resolution[0]}x{resolution[1]}",
+            "pH": _val("pH"),
+            "status": _val("status"),
+            "cand": _val("cand"),
+            "conf": _val("conf"),
+            "R": _val("R"),
+            "G": _val("G"),
+            "B": _val("B"),
+            "rawR": _val("rawR"),
+            "rawG": _val("rawG"),
+            "rawB": _val("rawB"),
+            "rawC": _val("rawC"),
+            "nh3_adc": _val("nh3_adc"),
+            "h2s_adc": _val("h2s_adc"),
+            "nh3_mV": _val("nh3_mV"),
+            "h2s_mV": _val("h2s_mV"),
+            "nh3_ratio": _val("nh3_ratio"),
+            "h2s_ratio": _val("h2s_ratio"),
+            "temp_c": _val("temp_c"),
+            "rh_pct": _val("rh_pct"),
+            "pressure_hpa": _val("pressure_hpa"),
+            "saturated": _val("saturated"),
+        }
+        try:
+            with csv_path.open("a", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=CAPTURE_CSV_COLUMNS)
+                if write_header:
+                    writer.writeheader()
+                writer.writerow(row)
+        except OSError:
+            pass
+
+    def has_capture_csv(self) -> bool:
+        return (Path(self.config.output_dir) / "capture_log.csv").is_file()
 
     def list_captures(self, limit: int = 30) -> List[Dict[str, Any]]:
         """Daftar file foto terbaru di folder output_dir."""
@@ -1123,6 +1266,22 @@ class CameraController:
         for p in items[:limit]:
             st = p.stat()
             meta_path = p.with_suffix(".json")
+            sensor_summary: Optional[Dict[str, Any]] = None
+            trigger_source: Optional[str] = None
+            if meta_path.exists():
+                try:
+                    with meta_path.open("r", encoding="utf-8") as fh:
+                        meta_doc = json.load(fh)
+                    trigger_source = meta_doc.get("trigger_source")
+                    sd = meta_doc.get("sensor_data")
+                    if isinstance(sd, dict):
+                        sensor_summary = {
+                            "id": sd.get("id"),
+                            "pH": sd.get("pH"),
+                            "status": sd.get("status"),
+                        }
+                except Exception:
+                    pass
             result.append(
                 {
                     "filename": p.name,
@@ -1131,6 +1290,8 @@ class CameraController:
                     "modified": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
                     "has_metadata": meta_path.exists(),
                     "metadata_file": meta_path.name if meta_path.exists() else None,
+                    "trigger_source": trigger_source,
+                    "sensor_summary": sensor_summary,
                 }
             )
         return result

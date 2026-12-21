@@ -52,7 +52,7 @@ fi
 echo ""
 echo "[3] Cek dependensi Python:"
 python3 - <<'PY'
-mods = ["picamera2", "libcamera", "numpy", "cv2", "PIL", "simplejpeg"]
+mods = ["picamera2", "libcamera", "numpy", "cv2", "PIL", "simplejpeg", "serial"]
 for m in mods:
     try:
         __import__(m)

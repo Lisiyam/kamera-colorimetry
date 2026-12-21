@@ -58,7 +58,12 @@ Gunakan paket sistem (`apt`) agar `picamera2` dan `libcamera` terhubung langsung
 
 ```bash
 sudo apt update
-sudo apt install -y python3-picamera2 python3-opencv python3-pil python3-numpy
+sudo apt install -y python3-picamera2 python3-opencv python3-pil python3-numpy python3-serial
+```
+
+Jika akan memakai **Opsi 3 (USB Serial ESP32-S3)**, tambahkan user ke grup `dialout` sekali saja lalu login ulang/reboot:
+```bash
+sudo usermod -aG dialout $USER
 ```
 
 *(Jika menggunakan virtual environment Python, buat dengan flag `--system-site-packages`: `python3 -m venv --system-site-packages venv` agar `picamera2` dan `libcamera` tetap terbaca.)*
@@ -86,8 +91,51 @@ Fitur yang tersedia di Web UI:
 
 Opsi tambahan:
 ```bash
-python3 camera_web.py --port 8080 --camera 0
+# Dual-Mode (HTTP + otomatis deteksi kabel USB Serial ESP32-S3) — DEFAULT
+python3 camera_web.py --port 8000 --camera 0 --serial auto
+
+# Tentukan port USB Serial secara manual (mis. /dev/ttyUSB0 atau /dev/serial/by-id/...)
+python3 camera_web.py --serial /dev/ttyUSB0 --baud 115200
+
+# Hanya HTTP REST API lokal (matikan listener USB Serial)
+python3 camera_web.py --serial off
 ```
+
+---
+
+## 4. Integrasi Dual-Mode dengan ESP32-S3 (Sensor TCS34725 pH Membran)
+
+`camera_web.py` mendukung **Dual-Mode (Opsi 2 + Opsi 3)** secara bersamaan dengan **deduplikasi otomatis berbasis `id` pengukuran** (`FoodSensor-01-<boot>-<seq>`), sehingga 1 kali scan TCS34725 hanya akan menghasilkan **1 foto membran** walaupun kedua jalur aktif:
+
+### Opsi 2 — HTTP REST API Lokal via WiFi
+- Pastikan Raspberry Pi 5 dan ESP32-S3 berada di jaringan WiFi yang sama (disarankan set **Static IP** untuk Raspberry Pi 5).
+- Di firmware ESP32-S3 (`include/iot_config.h`), pastikan:
+  ```cpp
+  #define ENABLE_CAM_HTTP   1
+  #define CAM_API_URL       "http://<IP-RASPBERRY-PI>:8000/api/capture"
+  ```
+- Setiap selesai scan warna TCS34725, ESP32-S3 mengirim `POST /api/capture` dengan JSON:
+  ```json
+  {
+    "source": "http",
+    "sensor_data": { "id": "FoodSensor-01-1-1", "pH": 6.42, "status": "CAUTION", ... }
+  }
+  ```
+
+### Opsi 3 — Kabel USB Serial (100% Offline)
+- Colokkan kabel **USB data** dari port USB-A Raspberry Pi 5 ke port USB-C berlabel **UART** pada board **ESP32-S3-DevKitC-1**.
+- Pastikan adaptor Raspberry Pi 5 cukup kuat (**5V 5A**), dan sensor (TCS34725, ADS1115, MEMS) tetap disuplai dari **power supply eksternal 5V → 3.3V dengan GND disatukan**.
+- Di firmware ESP32-S3 (`include/iot_config.h`), pastikan `#define ENABLE_CAM_SERIAL 1`.
+- Protokol baris USB Serial (otomatis dipisahkan dari MQTT `/log` dan membuka port tanpa auto-reset DTR/RTS):
+  - ESP32 → Raspi: `@@CAM_CAPTURE:<json_sensor_data>`
+  - Raspi → ESP32: `@@CAM_OK:<nama_file>` / `@@CAM_DUP:<nama_file>` / `@@CAM_ERR:<pesan>`
+
+### Hasil File Foto & Log Sinkronisasi
+- Foto membran disimpan otomatis dengan nama berisi timestamp, ID pengukuran, estimasi pH, dan status, misalnya:
+  `captures/20261221_140530_FoodSensor-01-3-10_pH6_42_CAUTION.png`
+- File sidecar `.json` menyertakan metadata kamera **dan** objek `sensor_data` lengkap dari ESP32-S3.
+- File **`captures/capture_log.csv`** mencatat tabel gabungan seluruh foto + data TCS34725, MEMS NH3/H2S, dan BME280 (bisa langsung diunduh dari Web UI).
+- Untuk mengambil foto secara manual dari ESP32-S3, kirim perintah `capture` lewat Serial Monitor atau dashboard MQTT.
 
 ### Mode B: Live Preview Desktop (Jendela OpenCV di Monitor Pi 5)
 ```bash
@@ -131,10 +179,11 @@ python3 camera_web.py --mock
 
 ---
 
-## 4. Struktur File
-- `camera_controller.py` — Modul inti pengontrol Picamera2 (thread-safe, capture JPG/PNG/DNG, live controls, metadata).
-- `camera_web.py` — Server Web Live Stream & Control Panel (tanpa dependensi framework web).
+## 5. Struktur File
+- `camera_controller.py` — Modul inti pengontrol Picamera2 (thread-safe, capture JPG/PNG/DNG, live controls, metadata JSON & log CSV).
+- `esp32_bridge.py` — Koordinator integrasi Dual-Mode ESP32-S3 (deduplikasi `entry_id` + listener USB Serial anti-auto-reset).
+- `camera_web.py` — Server Web Live Stream, Control Panel, HTTP API `/api/capture`, & panel status ESP32-S3.
 - `camera_desktop.py` — Aplikasi desktop live preview OpenCV.
 - `camera_cli.py` — Utilitas CLI untuk foto tunggal & timelapse.
 - `camera_config.json` — File konfigurasi default yang bisa diedit manual maupun disimpan dari UI.
-- `check_camera.sh` — Script diagnostik kamera CSI di Raspberry Pi 5.
+- `check_camera.sh` — Script diagnostik kamera CSI & dependensi Python di Raspberry Pi 5.
