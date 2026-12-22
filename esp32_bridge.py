@@ -1,21 +1,25 @@
-"""Bridge Integrasi Dual-Mode ESP32-S3 <-> Raspberry Pi 5 (HTTP Lokal + USB Serial).
+"""Bridge Integrasi ESP32-S3 <-> Raspberry Pi 5 (Offline USB Serial + HTTP Dual-Mode).
 
 Menyediakan:
 1. CaptureCoordinator:
-   - Mengkoordinasikan trigger foto dari berbagai jalur (HTTP API, USB Serial, Web UI)
+   - Mengkoordinasikan trigger foto dari berbagai jalur (USB Serial, HTTP API, Web UI)
      melalui satu instance CameraController (Picamera2 eksklusif).
    - Deduplikasi berbasis `entry_id` yang aman dari race condition (in-flight wait +
      cache TTL), sehingga jika ESP32 mengirim trigger lewat USB Serial dan HTTP WiFi
      secara bersamaan untuk scan yang sama, foto membran hanya diambil SATU kali.
    - Penamaan file otomatis dari metadata sensor ESP32 (timestamp + ID + pH + status).
+   - Otomatis mencatat setiap pengukuran & foto ke DataStore (SQLite lokal Raspi).
 
 2. Esp32SerialBridge:
-   - Listener background thread untuk kabel USB Serial dari ESP32-S3 (Opsi 3).
+   - Listener background thread untuk kabel USB Serial 2 arah dengan ESP32-S3.
    - Auto-detect port ESP32 (`--serial auto`) dan auto-reconnect jika kabel dicabut/pasang.
    - Membuka port tanpa memicu auto-reset DTR/RTS pada board ESP32-S3.
    - Mendukung protokol baris:
        ESP32 -> Raspi : @@CAM_CAPTURE:<json_sensor_data>
+                        @@ESP_STATUS:<json_status_esp32>
        Raspi -> ESP32 : @@CAM_OK:<filename> | @@CAM_DUP:<filename> | @@CAM_ERR:<pesan>
+                        perintah kontrol (start, stop, scan, warmup, capture, status,
+                        interval=N, calwhite, caldark, calreset)
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from camera_controller import CameraController
+from data_store import DataStore
 
 try:
     import serial
@@ -45,6 +50,7 @@ except ImportError:
 
 
 CAPTURE_LINE_PREFIX = "@@CAM_CAPTURE:"
+STATUS_LINE_PREFIX = "@@ESP_STATUS:"
 ACK_OK_PREFIX = "@@CAM_OK:"
 ACK_DUP_PREFIX = "@@CAM_DUP:"
 ACK_ERR_PREFIX = "@@CAM_ERR:"
@@ -104,15 +110,17 @@ class _InflightSlot:
 
 
 class CaptureCoordinator:
-    """Koordinator capture multi-jalur (HTTP, USB Serial, Web) dengan deduplikasi ID."""
+    """Koordinator capture multi-jalur (USB Serial, HTTP, Web) dengan deduplikasi ID + SQLite."""
 
     def __init__(
         self,
         controller: CameraController,
+        data_store: Optional[DataStore] = None,
         dedup_ttl_s: float = 300.0,
         dedup_max_entries: int = 256,
     ) -> None:
         self.controller = controller
+        self.data_store = data_store
         self.dedup_ttl_s = max(1.0, float(dedup_ttl_s))
         self.dedup_max_entries = max(16, int(dedup_max_entries))
 
@@ -159,11 +167,7 @@ class CaptureCoordinator:
         entry_id: Optional[str] = None,
         source: str = "web",
     ) -> Tuple[Dict[str, Any], bool]:
-        """Ambil foto dengan deduplikasi thread-safe berdasarkan `entry_id`.
-
-        Returns:
-            (capture_result, deduplicated)
-        """
+        """Ambil foto dengan deduplikasi thread-safe berdasarkan `entry_id` + simpan ke SQLite."""
         norm_source = (source or "web").strip().lower()
         clean_sensor = sensor_data if isinstance(sensor_data, dict) and sensor_data else None
 
@@ -220,6 +224,17 @@ class CaptureCoordinator:
                 sensor_data=clean_sensor,
                 trigger_source=norm_source,
             )
+            if self.data_store is not None:
+                try:
+                    db_info = self.data_store.record_measurement(
+                        capture_result=result,
+                        sensor_data=clean_sensor,
+                        trigger_source=norm_source,
+                    )
+                    result["session_id"] = db_info["session_id"]
+                    result["measurement_id"] = db_info["measurement_id"]
+                except Exception as db_exc:
+                    print(f"[DB] Gagal simpan pengukuran ke SQLite: {db_exc}", file=sys.stderr)
         except Exception as exc:
             if eff_entry_id and own_slot is not None:
                 with self._lock:
@@ -252,7 +267,7 @@ class CaptureCoordinator:
 
     def get_summary(self) -> Dict[str, Any]:
         with self._lock:
-            return {
+            summary: Dict[str, Any] = {
                 "stats": dict(self._stats),
                 "last_trigger_source": self._last_trigger_source,
                 "last_trigger_time": self._last_trigger_time,
@@ -261,10 +276,14 @@ class CaptureCoordinator:
                 "has_csv": self.controller.has_capture_csv(),
                 "csv_filename": "capture_log.csv",
             }
+        if self.data_store is not None:
+            summary["active_session"] = self.data_store.get_active_session()
+            summary["db_counts"] = self.data_store.get_counts()
+        return summary
 
 
 class Esp32SerialBridge:
-    """Listener background USB Serial untuk trigger kamera dari ESP32-S3 (Opsi 3)."""
+    """Bridge USB Serial 2 arah ESP32-S3 <-> Raspberry Pi 5 (Offline Standalone)."""
 
     def __init__(
         self,
@@ -290,11 +309,25 @@ class Esp32SerialBridge:
         self._captures_ok = 0
         self._captures_dup = 0
         self._captures_err = 0
-        self._recent_logs: Deque[str] = deque(maxlen=60)
+
+        self._esp_status: Optional[Dict[str, Any]] = None
+        self._esp_status_at: Optional[float] = None
+        self._log_seq = 0
+        self._log_entries: Deque[Dict[str, Any]] = deque(maxlen=300)
 
     @property
     def enabled(self) -> bool:
         return self.port_spec.lower() not in ("off", "none", "disabled", "")
+
+    def _append_log_locked(self, text: str) -> None:
+        self._log_seq += 1
+        self._log_entries.append(
+            {
+                "seq": self._log_seq,
+                "ts": datetime.now().strftime("%H:%M:%S"),
+                "text": text,
+            }
+        )
 
     def start(self) -> None:
         if not self.enabled:
@@ -336,7 +369,6 @@ class Esp32SerialBridge:
             return None
         spec = self.port_spec
         if spec.lower() != "auto":
-            # Jika path POSIX (/dev/...), cek dulu apakah device sudah muncul
             if spec.startswith("/") and not Path(spec).exists():
                 return None
             return spec
@@ -345,19 +377,16 @@ class Esp32SerialBridge:
         if not ports:
             return None
 
-        # Prioritas 1: VID resmi Espressif / CP210x / CH34x / FTDI
         for p in ports:
             if p.vid in KNOWN_ESP32_VIDS:
                 return p.device
 
-        # Prioritas 2: deskripsi mengandung USB-UART / ESP32
         keywords = ("cp210", "ch340", "ch343", "ch910", "esp32", "usb serial", "uart")
         for p in ports:
             desc = f"{p.description or ''} {p.manufacturer or ''} {p.hwid or ''}".lower()
             if any(kw in desc for kw in keywords):
                 return p.device
 
-        # Prioritas 3 (Linux/Raspi): /dev/ttyUSB* atau /dev/ttyACM*
         for p in ports:
             dev = p.device or ""
             if dev.startswith("/dev/ttyUSB") or dev.startswith("/dev/ttyACM"):
@@ -403,8 +432,14 @@ class Esp32SerialBridge:
                     self._connected = True
                     self._active_port = port_path
                     self._last_error = None
+                    self._append_log_locked(
+                        f"[RASPI] Terhubung ke ESP32-S3 di {port_path} ({self.baudrate} baud)"
+                    )
                 print(f"[ESP32-USB] Terhubung ke {port_path} ({self.baudrate} baud)")
                 buf.clear()
+
+                # Minta status awal ESP32 begitu tersambung
+                self._write_raw("status")
 
                 while not self._stop_event.is_set():
                     chunk = ser.read(256)
@@ -425,6 +460,7 @@ class Esp32SerialBridge:
                     self._connected = False
                     self._active_port = None
                     self._ser = None
+                    self._append_log_locked(f"[RASPI][WARN] USB terputus ({port_path}): {err_msg}")
                 if err_msg != prev_err:
                     print(f"[ESP32-USB] Koneksi terputus ({port_path}): {err_msg}", file=sys.stderr)
             finally:
@@ -442,20 +478,21 @@ class Esp32SerialBridge:
             if not self._stop_event.is_set():
                 self._stop_event.wait(self.reconnect_interval)
 
-    def _write_ack(self, line: str) -> None:
+    def _write_raw(self, line: str) -> bool:
         payload = (line.rstrip("\r\n") + "\n").encode("utf-8")
         with self._lock:
             ser = self._ser
         if ser is None:
-            return
+            return False
         try:
             ser.write(payload)
             ser.flush()
+            return True
         except Exception:
-            pass
+            return False
 
     def handle_incoming_line(self, line: str) -> Optional[str]:
-        """Proses 1 baris dari ESP32-S3; mengembalikan string ACK jika perintah capture."""
+        """Proses 1 baris dari ESP32-S3; kembalikan string ACK jika perintah capture."""
         text = line.strip()
         if not text:
             return None
@@ -463,87 +500,110 @@ class Esp32SerialBridge:
         with self._lock:
             self._rx_lines += 1
 
-        if not text.startswith(CAPTURE_LINE_PREFIX):
-            ts = datetime.now().strftime("%H:%M:%S")
-            with self._lock:
-                self._recent_logs.append(f"[{ts}] {text}")
-            return None
-
-        raw_json = text[len(CAPTURE_LINE_PREFIX) :].strip()
-        payload: Dict[str, Any] = {}
-        if raw_json:
+        # 1. Protokol status ESP32-S3: @@ESP_STATUS:{...}
+        if text.startswith(STATUS_LINE_PREFIX):
+            raw_json = text[len(STATUS_LINE_PREFIX) :].strip()
             try:
                 parsed = json.loads(raw_json)
                 if isinstance(parsed, dict):
-                    payload = parsed
-                else:
-                    raise ValueError("Payload bukan objek JSON")
+                    with self._lock:
+                        self._esp_status = parsed
+                        self._esp_status_at = time.time()
+            except Exception:
+                pass
+            return None
+
+        # 2. Protokol trigger kamera: @@CAM_CAPTURE:{...}
+        if text.startswith(CAPTURE_LINE_PREFIX):
+            raw_json = text[len(CAPTURE_LINE_PREFIX) :].strip()
+            payload: Dict[str, Any] = {}
+            if raw_json:
+                try:
+                    parsed = json.loads(raw_json)
+                    if isinstance(parsed, dict):
+                        payload = parsed
+                    else:
+                        raise ValueError("Payload bukan objek JSON")
+                except Exception as exc:
+                    ack = f"{ACK_ERR_PREFIX}json_invalid"
+                    with self._lock:
+                        self._captures_err += 1
+                        self._append_log_locked(f"[CAM-USB][ERROR] JSON tidak valid: {exc}")
+                    self._write_raw(ack)
+                    return ack
+
+            sensor_data = (
+                payload.get("sensor_data") if isinstance(payload.get("sensor_data"), dict) else None
+            )
+            if sensor_data is None and any(
+                k in payload for k in ("id", "pH", "status", "rawR", "R", "temp_c")
+            ):
+                sensor_data = payload
+
+            try:
+                result, deduplicated = self.coordinator.trigger_capture(
+                    filename=payload.get("filename"),
+                    fmt=payload.get("format"),
+                    use_full_res=payload.get("use_full_res"),
+                    save_dng=payload.get("save_dng"),
+                    save_metadata=payload.get("save_metadata"),
+                    sensor_data=sensor_data,
+                    entry_id=payload.get("entry_id") or payload.get("id"),
+                    source="serial",
+                )
+                fname = result["filename"]
+                ack = f"{ACK_DUP_PREFIX if deduplicated else ACK_OK_PREFIX}{fname}"
+                with self._lock:
+                    if deduplicated:
+                        self._captures_dup += 1
+                    else:
+                        self._captures_ok += 1
+                    tag = "DUP" if deduplicated else "OK"
+                    self._append_log_locked(f"[CAM-USB] {tag}: Foto tersimpan -> {fname}")
+                print(f"[ESP32-USB] Capture {tag}: {fname}")
+                self._write_raw(ack)
+                return ack
             except Exception as exc:
-                ack = f"{ACK_ERR_PREFIX}json_invalid"
+                ack = f"{ACK_ERR_PREFIX}{str(exc)[:80]}"
                 with self._lock:
                     self._captures_err += 1
-                    self._recent_logs.append(f"[CAM-USB] JSON tidak valid: {exc}")
-                self._write_ack(ack)
+                    self._append_log_locked(f"[CAM-USB][ERROR] Gagal capture: {exc}")
+                print(f"[ESP32-USB] Gagal capture: {exc}", file=sys.stderr)
+                self._write_raw(ack)
                 return ack
 
-        # Payload bisa langsung berupa JSON sensor ESP32 (punya field id/pH/status),
-        # atau dibungkus {"filename": ..., "sensor_data": {...}}
-        sensor_data = payload.get("sensor_data") if isinstance(payload.get("sensor_data"), dict) else None
-        if sensor_data is None and any(
-            k in payload for k in ("id", "pH", "status", "rawR", "R", "temp_c")
-        ):
-            sensor_data = payload
-
-        try:
-            result, deduplicated = self.coordinator.trigger_capture(
-                filename=payload.get("filename"),
-                fmt=payload.get("format"),
-                use_full_res=payload.get("use_full_res"),
-                save_dng=payload.get("save_dng"),
-                save_metadata=payload.get("save_metadata"),
-                sensor_data=sensor_data,
-                entry_id=payload.get("entry_id") or payload.get("id"),
-                source="serial",
-            )
-            fname = result["filename"]
-            ack = f"{ACK_DUP_PREFIX if deduplicated else ACK_OK_PREFIX}{fname}"
-            with self._lock:
-                if deduplicated:
-                    self._captures_dup += 1
-                else:
-                    self._captures_ok += 1
-                tag = "DUP" if deduplicated else "OK"
-                self._recent_logs.append(f"[CAM-USB] {tag}: {fname}")
-            print(f"[ESP32-USB] Capture {tag}: {fname}")
-            self._write_ack(ack)
-            return ack
-        except Exception as exc:
-            ack = f"{ACK_ERR_PREFIX}{str(exc)[:80]}"
-            with self._lock:
-                self._captures_err += 1
-                self._recent_logs.append(f"[CAM-USB] ERR: {exc}")
-            print(f"[ESP32-USB] Gagal capture: {exc}", file=sys.stderr)
-            self._write_ack(ack)
-            return ack
+        # 3. Baris log serial biasa dari ESP32-S3 -> tampilkan di Serial Monitor Web UI
+        with self._lock:
+            self._append_log_locked(text)
+        return None
 
     def send_command(self, cmd: str) -> bool:
-        """Kirim perintah teks ke ESP32-S3 lewat USB Serial (mis. 'capture', 'calinfo', 'b')."""
+        """Kirim perintah teks ke ESP32-S3 lewat USB Serial (mis. 'start', 'stop', 'scan')."""
         clean = str(cmd).strip()
         if not clean:
             return False
+        ok = self._write_raw(clean)
+        if ok:
+            with self._lock:
+                self._append_log_locked(f"[WEB->ESP32] Kirim perintah: {clean}")
+        return ok
+
+    def get_logs_since(self, after_seq: int = 0) -> Dict[str, Any]:
         with self._lock:
-            ser = self._ser
-        if ser is None:
-            return False
-        try:
-            ser.write((clean + "\n").encode("utf-8"))
-            ser.flush()
-            return True
-        except Exception:
-            return False
+            entries = [e for e in self._log_entries if e["seq"] > after_seq]
+            return {"latest_seq": self._log_seq, "logs": entries}
+
+    def clear_logs(self) -> None:
+        with self._lock:
+            self._log_entries.clear()
 
     def get_status(self, include_logs: bool = False) -> Dict[str, Any]:
         with self._lock:
+            status_age = (
+                round(max(0.0, time.time() - self._esp_status_at), 1)
+                if self._esp_status_at is not None
+                else None
+            )
             data: Dict[str, Any] = {
                 "enabled": self.enabled,
                 "pyserial_available": PYSERIAL_AVAILABLE,
@@ -556,7 +616,10 @@ class Esp32SerialBridge:
                 "captures_ok": self._captures_ok,
                 "captures_dup": self._captures_dup,
                 "captures_err": self._captures_err,
+                "device_status": copy.deepcopy(self._esp_status),
+                "device_status_age_s": status_age,
+                "latest_log_seq": self._log_seq,
             }
             if include_logs:
-                data["recent_logs"] = list(self._recent_logs)
+                data["recent_logs"] = [f"[{e['ts']}] {e['text']}" for e in self._log_entries[-80:]]
             return data

@@ -57,8 +57,8 @@ for mod, pkg in [("picamera2", "python3-picamera2"), ("serial", "python3-serial"
         print(f"  [WARN] Modul Python '{mod}' belum terpasang. Install: sudo apt install -y {pkg}")
 PY
 
-# 2. Pasang aturan sudoers terbatas HANYA untuk poweroff & reboot (Safe Shutdown dari Web UI)
-echo "[2/4] Mengatur izin Safe Shutdown / Reboot (${SUDOERS_FILE})..."
+# 2. Pasang aturan sudoers terbatas HANYA untuk poweroff/reboot, sync jam, & pindah mode WiFi
+echo "[2/4] Mengatur izin sistem headless (${SUDOERS_FILE})..."
 POWER_CMDS=()
 for candidate in /usr/bin/systemctl /bin/systemctl; do
   if [ -x "${candidate}" ]; then
@@ -67,6 +67,18 @@ for candidate in /usr/bin/systemctl /bin/systemctl; do
 done
 if [ -x /usr/sbin/shutdown ]; then
   POWER_CMDS+=("/usr/sbin/shutdown -h now" "/usr/sbin/shutdown -r now")
+fi
+for date_bin in /usr/bin/date /bin/date; do
+  if [ -x "${date_bin}" ]; then
+    POWER_CMDS+=("${date_bin} -s @*")
+  fi
+done
+if [ -f "${APP_DIR}/switch_wifi_mode.sh" ]; then
+  chmod +x "${APP_DIR}/switch_wifi_mode.sh" || true
+  POWER_CMDS+=("${APP_DIR}/switch_wifi_mode.sh ap" "${APP_DIR}/switch_wifi_mode.sh client")
+  if [ -x /usr/bin/bash ]; then
+    POWER_CMDS+=("/usr/bin/bash ${APP_DIR}/switch_wifi_mode.sh ap" "/usr/bin/bash ${APP_DIR}/switch_wifi_mode.sh client")
+  fi
 fi
 
 if [ "${#POWER_CMDS[@]}" -gt 0 ]; then
@@ -80,14 +92,14 @@ if [ "${#POWER_CMDS[@]}" -gt 0 ]; then
   done
   TMP_SUDOERS="$(mktemp)"
   cat > "${TMP_SUDOERS}" <<EOF
-# Izin terbatas untuk tombol Safe Shutdown & Reboot di camera_web.py
+# Izin terbatas untuk Safe Shutdown, Sync Jam, & Pindah Mode WiFi di camera_web.py
 ${SERVICE_USER} ALL=(root) NOPASSWD: ${JOINED_CMDS}
 EOF
   if sudo visudo -cf "${TMP_SUDOERS}" >/dev/null; then
     sudo install -m 0440 -o root -g root "${TMP_SUDOERS}" "${SUDOERS_FILE}"
-    echo "  [OK] Sudoers Safe Shutdown terpasang dan tervalidasi."
+    echo "  [OK] Sudoers headless (Safe Shutdown, Sync Jam, WiFi Switch) terpasang."
   else
-    echo "  [WARN] Validasi sudoers gagal; melewati pengaturan Safe Shutdown." >&2
+    echo "  [WARN] Validasi sudoers gagal; melewati pengaturan sudoers." >&2
   fi
   rm -f "${TMP_SUDOERS}"
 fi

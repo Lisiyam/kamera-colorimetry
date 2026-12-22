@@ -179,36 +179,47 @@ python3 camera_web.py --mock
 
 ---
 
-## 5. Mode Headless (Auto-Start Tanpa Monitor & Safe Shutdown)
+## 5. Mode Standalone 100% Offline (Access Point + Database SQLite + Headless Auto-Start)
 
-Agar Raspberry Pi 5 **otomatis menjalankan `camera_web.py` setiap kali dicolok listrik** (tanpa monitor, keyboard, maupun terminal), jalankan installer berikut **1 kali saja** di Raspberry Pi 5:
+Raspberry Pi 5 dapat berjalan sebagai **server & database pusat 100% offline** tanpa internet, tanpa router lab, dan tanpa monitor:
+- **WiFi Access Point bawaan:** SSID **`FreshScan-Colorimetry`**, Password **`colorimetry!`**, IP statis **`192.168.4.1`**.
+- **Satu Web Control Panel Terpadu (`http://192.168.4.1:8000`):**
+  1. **Tab Kontrol & Sensor:** kontrol ESP32-S3 via kabel USB Serial (`Mulai Scan`, `Stop`, `Scan 1x + Foto`, `Warm-up TCS`, `Interval`, `Kalibrasi WHITE/DARK`), pembacaan pH/CIELCh/RGB/BME280, live preview mini, & Serial Monitor.
+  2. **Tab Kamera & Galeri:** live MJPEG penuh, Lock AE & AWB, semua slider kamera, & galeri foto.
+  3. **Tab Data & Unduh:** database SQLite (`captures/freshscan.db`), manajemen **Sesi Pengujian**, grafik tren pH offline, tabel riwayat, & tombol **Unduh CSV** maupun **Unduh ZIP (CSV + semua foto + JSON)**.
+  4. **Tab Sistem Raspi:** auto sync jam dari browser, pindah mode WiFi **Access Point ↔ WiFi Internet** (anti-terkunci dengan *auto-fallback* 20 detik ke AP), cek SD Card, & **Safe Shutdown / Reboot**.
 
+### Setup 1 Kali di Raspberry Pi 5
 ```bash
-chmod +x install_autostart.sh uninstall_autostart.sh
-./install_autostart.sh
+cd ~/kamera-colorimetry
+git pull
+chmod +x setup_ap.sh switch_wifi_mode.sh install_autostart.sh uninstall_autostart.sh
+./install_autostart.sh     # Pasang auto-start systemd + izin Safe Shutdown, Sync Jam, & WiFi Switch
+./setup_ap.sh              # Buat profil WiFi AP 'FreshScan-Colorimetry' (password: 'colorimetry!')
+./switch_wifi_mode.sh ap   # Aktifkan mode Access Point (atau jalankan saat siap offline)
 ```
 
-Yang dikerjakan otomatis oleh `install_autostart.sh`:
-1. Menambahkan user ke grup `video` (kamera) dan `dialout` (USB Serial ESP32-S3).
-2. Mendaftarkan dan mengaktifkan service `systemd` **`freshscan-camera.service`** (`camera_web.py --serial auto` dengan `Restart=always` bila terjadi gangguan).
-3. Memasang aturan `sudoers` terbatas khusus `poweroff`/`reboot` agar tombol **Matikan Raspi (Safe Shutdown)** dan **Reboot Raspi** di halaman web `camera_web.py` bekerja langsung dari browser laptop/HP.
-
-Perintah pemantauan service (opsional via SSH):
-```bash
-sudo systemctl status freshscan-camera
-journalctl -u freshscan-camera -f
-sudo systemctl restart freshscan-camera
-./uninstall_autostart.sh   # bila ingin menonaktifkan auto-start
-```
+Setelah aktif:
+- Sambungkan HP/laptop ke WiFi **`FreshScan-Colorimetry`** (password: **`colorimetry!`**) lalu buka **`http://192.168.4.1:8000`**.
+- Jika sewaktu-waktu butuh internet di Raspi untuk `git pull` / update:
+  - Klik **Pindah ke WiFi Internet** di Tab **4. Sistem Raspi**, atau jalankan `./switch_wifi_mode.sh client` via SSH, atau cukup colok kabel LAN Ethernet.
+- Untuk melihat log service:
+  ```bash
+  sudo systemctl status freshscan-camera
+  journalctl -u freshscan-camera -f
+  ./uninstall_autostart.sh   # bila ingin menonaktifkan auto-start
+  ```
 
 ---
 
 ## 6. Struktur File
 - `camera_controller.py` — Modul inti pengontrol Picamera2 (thread-safe, capture JPG/PNG/DNG, live controls, metadata JSON & log CSV).
-- `esp32_bridge.py` — Koordinator integrasi Dual-Mode ESP32-S3 (deduplikasi `entry_id` + listener USB Serial anti-auto-reset).
-- `camera_web.py` — Server Web Live Stream, Control Panel, HTTP API `/api/capture`, panel status ESP32-S3, & Safe Shutdown/Reboot.
-- `remote_dashboard_kalibrasi1.1.html` — Dashboard Web MQTT untuk kontrol ESP32-S3 (TCS34725 + BME280 + tombol `Ambil foto` & `Warm-up TCS`).
-- `install_autostart.sh` / `uninstall_autostart.sh` — Installer & uninstaller auto-start `systemd` + izin Safe Shutdown untuk mode headless.
+- `data_store.py` — Database lokal SQLite (`freshscan.db`), manajemen Sesi Pengujian, & export CSV/ZIP paket lengkap.
+- `esp32_bridge.py` — Bridge USB Serial 2 arah & koordinator deduplikasi `entry_id` + status/log live ESP32-S3.
+- `camera_web.py` — Server Web Control Panel Terpadu 4-Tab (Kontrol ESP32, Kamera/Galeri, Data/Unduh, Sistem Raspi).
+- `setup_ap.sh` / `switch_wifi_mode.sh` — Setup WiFi Access Point `FreshScan-Colorimetry` & switch AP ↔ WiFi Internet (auto-fallback).
+- `install_autostart.sh` / `uninstall_autostart.sh` — Installer & uninstaller auto-start `systemd` + izin headless.
+- `remote_dashboard_kalibrasi1.1.html` — Dashboard Web MQTT opsional (bila `ENABLE_IOT 1` diaktifkan di ESP32-S3).
 - `camera_desktop.py` — Aplikasi desktop live preview OpenCV.
 - `camera_cli.py` — Utilitas CLI untuk foto tunggal & timelapse.
 - `camera_config.json` — File konfigurasi default yang bisa diedit manual maupun disimpan dari UI.
