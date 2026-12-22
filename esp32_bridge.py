@@ -140,6 +140,35 @@ class CaptureCoordinator:
         self._last_capture: Optional[Dict[str, Any]] = None
         self._last_trigger_source: Optional[str] = None
         self._last_trigger_time: Optional[str] = None
+        self._hydrate_from_store()
+
+    def _hydrate_from_store(self) -> None:
+        """Muat pembacaan terakhir dari SQLite agar panel langsung terisi saat server start."""
+        if self.data_store is None:
+            return
+        try:
+            active = self.data_store.get_active_session()
+            rows = self.data_store.list_measurements(session_id=active["id"], limit=1, ascending=False)
+            if not rows:
+                rows = self.data_store.list_measurements(session_id=None, limit=1, ascending=False)
+            if not rows:
+                return
+            r = rows[0]
+            self._last_trigger_source = r.get("trigger_source")
+            self._last_trigger_time = r.get("timestamp")
+            if r.get("filename"):
+                self._last_capture = {
+                    "filename": r["filename"],
+                    "metadata_file": r.get("metadata_file"),
+                    "iso_timestamp": r.get("timestamp"),
+                    "trigger_source": r.get("trigger_source"),
+                }
+            if r.get("raw_json"):
+                parsed = json.loads(r["raw_json"])
+                if isinstance(parsed, dict):
+                    self._last_sensor_data = parsed
+        except Exception:
+            pass
 
     def _prune_cache_locked(self, now: float) -> None:
         expired = [k for k, (ts, _) in self._cache.items() if (now - ts) > self.dedup_ttl_s]
