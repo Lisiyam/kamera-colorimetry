@@ -20,7 +20,13 @@ from __future__ import annotations
 import argparse
 import json
 import mimetypes
+import os
+import shutil
 import socket
+import subprocess
+import sys
+import threading
+import time
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -465,6 +471,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <button id="btnSaveCfg" class="success">Simpan Config</button>
       <button id="btnLoadCfg">Muat Config</button>
       <button id="btnResetCfg" class="danger">Reset Default</button>
+      <button id="btnShutdownHeader" class="danger" title="Matikan Raspberry Pi 5 dengan aman sebelum mencabut daya">Matikan Raspi</button>
     </div>
   </header>
 
@@ -507,8 +514,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div class="tele-item"><span>Estimasi pH</span><strong id="ePh">-</strong></div>
           <div class="tele-item"><span>Status Membran</span><strong id="eStatus">-</strong></div>
           <div class="tele-item"><span>RGB TCS34725</span><strong id="eRgb">-</strong></div>
-          <div class="tele-item"><span>NH3 / H2S (ADC)</span><strong id="eGas">-</strong></div>
-          <div class="tele-item"><span>Suhu / RH</span><strong id="eEnv">-</strong></div>
+          <div class="tele-item"><span>CIELCh (L / C / h)</span><strong id="eLch">-</strong></div>
+          <div class="tele-item"><span>Suhu / RH (BME280)</span><strong id="eEnv">-</strong></div>
         </div>
         <div class="esp-foot">
           <span id="espLastInfo">Endpoint HTTP: POST /api/capture | Menunggu trigger dari ESP32-S3...</span>
@@ -728,6 +735,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </div>
         </div>
       </details>
+
+      <details class="section">
+        <summary>7. Sistem Raspberry Pi (Mode Headless)</summary>
+        <div class="section-body">
+          <div style="font-size:0.78rem; color:var(--muted);">
+            Gunakan tombol di bawah untuk mematikan atau me-restart Raspberry Pi 5 dengan aman
+            tanpa monitor/terminal agar SD Card dan foto terakhir tidak korup.
+          </div>
+          <div class="row" style="gap:8px;">
+            <button id="btnRebootPi" class="warn" style="flex:1;">Reboot Raspi</button>
+            <button id="btnShutdownPi" class="danger" style="flex:1;">Matikan Raspi</button>
+          </div>
+        </div>
+      </details>
     </aside>
   </main>
 
@@ -905,7 +926,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         $("ePh").textContent = sd.pH != null ? Number(sd.pH).toFixed(2) : "-";
         $("eStatus").textContent = sd.status || "-";
         $("eRgb").textContent = sd.R != null ? `${sd.R}, ${sd.G}, ${sd.B}` : "-";
-        $("eGas").textContent = sd.nh3_adc != null ? `${sd.nh3_adc} / ${sd.h2s_adc}` : "-";
+        $("eLch").textContent = sd.L != null ? `${Number(sd.L).toFixed(1)} / ${Number(sd.C).toFixed(1)} / ${Number(sd.h).toFixed(1)}°` : "-";
         $("eEnv").textContent = sd.temp_c != null ? `${sd.temp_c}°C / ${sd.rh_pct}%` : "-";
       }
 
@@ -1120,6 +1141,28 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
     });
 
+    async function requestSystemPower(action) {
+      const isShutdown = action === "shutdown";
+      const confirmMsg = isShutdown
+        ? "Matikan Raspberry Pi 5 dengan aman?\n\nSetelah klik OK, tunggu ~15 detik sampai lampu LED hijau Raspi berhenti berkedip sebelum mencabut kabel daya."
+        : "Restart (reboot) Raspberry Pi 5 sekarang?\n\nServer kamera akan otomatis aktif kembali setelah Raspi selesai booting (~20 detik).";
+      if (!confirm(confirmMsg)) return;
+      try {
+        const res = await api(`/api/system/${action}`, {
+          method: "POST",
+          body: JSON.stringify({ confirm: true }),
+        });
+        showToast(res.message || (isShutdown ? "Raspberry Pi sedang dimatikan..." : "Raspberry Pi sedang reboot..."));
+        $("lastCaptureInfo").textContent = res.message || "Perintah sistem dikirim.";
+      } catch (err) {
+        showToast(`Gagal ${action}: ${err.message}`);
+      }
+    }
+
+    $("btnShutdownHeader").addEventListener("click", () => requestSystemPower("shutdown"));
+    $("btnShutdownPi").addEventListener("click", () => requestSystemPower("shutdown"));
+    $("btnRebootPi").addEventListener("click", () => requestSystemPower("reboot"));
+
     document.addEventListener("keydown", (e) => {
       if (e.code === "Space" && !["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) {
         e.preventDefault();
@@ -1144,6 +1187,61 @@ def get_local_ip() -> str:
             return s.getsockname()[0]
     except OSError:
         return "127.0.0.1"
+
+
+def _schedule_host_power_action(
+    action: str,
+    controller: CameraController,
+    serial_bridge: Optional[Esp32SerialBridge],
+    delay_s: float = 1.2,
+) -> None:
+    """Tutup kamera + flush disk lalu jalankan systemctl poweroff/reboot di background."""
+    sys_cmd = "poweroff" if action == "shutdown" else "reboot"
+
+    def _worker() -> None:
+        time.sleep(delay_s)
+        try:
+            if serial_bridge is not None:
+                serial_bridge.stop()
+        except Exception:
+            pass
+        try:
+            controller.stop()
+        except Exception:
+            pass
+        if hasattr(os, "sync"):
+            try:
+                os.sync()
+            except Exception:
+                pass
+
+        candidates = []
+        for p in ("/usr/bin/systemctl", "/bin/systemctl"):
+            if Path(p).is_file() and p not in candidates:
+                candidates.append(p)
+        found = shutil.which("systemctl")
+        if found and found not in candidates:
+            candidates.append(found)
+
+        cmds = [[ "sudo", "-n", p, sys_cmd ] for p in candidates]
+        cmds.extend([[ p, sys_cmd ] for p in candidates])
+        cmds.append(["sudo", "-n", "/usr/sbin/shutdown", "-h" if action == "shutdown" else "-r", "now"])
+
+        for cmd in cmds:
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+                if proc.returncode == 0:
+                    return
+            except Exception:
+                continue
+
+        print(
+            f"[SYSTEM] Gagal menjalankan {sys_cmd}. Jalankan ./install_autostart.sh di Raspberry Pi "
+            "agar izin sudoers tanpa password untuk Safe Shutdown aktif.",
+            file=sys.stderr,
+        )
+
+    threading.Thread(target=_worker, name=f"SystemPower-{action}", daemon=True).start()
 
 
 def make_handler(
@@ -1309,6 +1407,35 @@ def make_handler(
                 if path == "/api/config/reset":
                     reset_cfg = controller.reset_defaults()
                     self._send_json({"ok": True, "config": reset_cfg})
+                    return
+
+                if path in ("/api/system/shutdown", "/api/system/reboot"):
+                    action = "shutdown" if path.endswith("/shutdown") else "reboot"
+                    if body.get("confirm") is not True:
+                        self._send_json(
+                            {"error": "Konfirmasi diperlukan (kirim {\"confirm\": true})"},
+                            HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    if controller.mock or not sys.platform.startswith("linux"):
+                        self._send_json(
+                            {
+                                "ok": True,
+                                "simulated": True,
+                                "action": action,
+                                "message": f"[SIMULASI] Perintah {action} diterima (tidak mematikan perangkat non-Linux/mock).",
+                            }
+                        )
+                        return
+
+                    _schedule_host_power_action(action, controller, serial_bridge)
+                    msg = (
+                        "Kamera ditutup & data disinkronkan. Raspberry Pi 5 akan mati dalam ~3 detik — "
+                        "tunggu LED hijau berhenti berkedip sebelum mencabut daya."
+                        if action == "shutdown"
+                        else "Kamera ditutup & data disinkronkan. Raspberry Pi 5 sedang reboot (~20 detik)..."
+                    )
+                    self._send_json({"ok": True, "simulated": False, "action": action, "message": msg})
                     return
 
                 self._send_json({"error": "Endpoint tidak ditemukan"}, HTTPStatus.NOT_FOUND)

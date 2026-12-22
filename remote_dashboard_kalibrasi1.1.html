@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Food Sensor Console</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;600;700&family=Martian+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<style>
+:root{
+  --bg:#e8ecee; --panel:#f6f8f8; --ink:#13242b; --mute:#5d717a; --line:#cbd5d9;
+  --accent:#0b6e78; --accent-ink:#fff; --ok:#1d7a3e; --warn:#b7791f; --bad:#b3261e; --doubt:#6b4fbb;
+  --term:#0f1b20; --term-ink:#cfe3e8;
+  --sans:'Schibsted Grotesk',system-ui,sans-serif; --mono:'Martian Mono',ui-monospace,Consolas,monospace;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#0c1519; --panel:#142126; --ink:#e3eef1; --mute:#8aa0a8; --line:#25363c;
+  --accent:#3fb6c2; --accent-ink:#06191c; --ok:#4cc27a; --warn:#e0b04a; --bad:#ef6b61; --doubt:#b9a2ff; --term:#081013;
+}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 var(--sans)}
+header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:14px 20px;border-bottom:1px solid var(--line)}
+h1{font-size:18px;margin:0;font-weight:700;letter-spacing:-.01em;margin-right:auto}
+.pill{font:500 12px var(--mono);padding:4px 10px;border-radius:99px;border:1px solid var(--line);background:var(--panel);color:var(--mute)}
+.pill.on{color:var(--ok);border-color:var(--ok)} .pill.off{color:var(--bad);border-color:var(--bad)}
+main{display:grid;grid-template-columns:minmax(300px,400px) 1fr;gap:16px;padding:16px 20px;max-width:1400px;margin:auto}
+@media(max-width:900px){main{grid-template-columns:1fr}}
+.col{display:flex;flex-direction:column;gap:16px;min-width:0}
+section{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px}
+h2{font-size:13px;margin:0 0 12px;font-weight:600;color:var(--mute)}
+label{display:block;font-size:12px;color:var(--mute);margin:8px 0 3px}
+select{padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);font:13px var(--mono)}
+input[type=text],input[type=password],input[type=number]{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);font:13px var(--mono)}
+button{font:600 14px var(--sans);padding:9px 14px;border-radius:7px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer}
+button.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+button:disabled{opacity:.4;cursor:not-allowed}
+button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.chk{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--mute);margin-top:8px}
+.state{font-size:26px;font-weight:700;letter-spacing:-.02em;margin-bottom:8px}
+.bar{height:10px;border-radius:5px;background:var(--bg);border:1px solid var(--line);overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--accent);transition:width .6s linear}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;margin-top:12px;font:12px var(--mono)}
+.kv b{font-weight:400;color:var(--mute)} .kv span{text-align:right}
+.ph{display:flex;align-items:center;gap:14px}
+.ph .n{font:500 40px var(--mono);letter-spacing:-.03em;line-height:1}
+.ph .n.txt{font-size:20px;letter-spacing:0}
+.sw{width:44px;height:44px;border-radius:8px;border:1px solid var(--line);background:#888}
+.badge{font:600 12px var(--mono);padding:3px 8px;border-radius:5px;border:1px solid currentColor}
+#term{background:var(--term);border-radius:10px;border:1px solid var(--line);display:flex;flex-direction:column;height:calc(100vh - 110px);min-height:420px}
+#term .tb{display:flex;gap:10px;align-items:center;padding:8px 12px;border-bottom:1px solid #ffffff18;color:var(--term-ink);font-size:12px}
+#term .tb b{margin-right:auto;font-weight:600}
+#term .tb button{padding:4px 10px;font-size:12px;background:transparent;color:var(--term-ink);border-color:#ffffff30}
+#log{flex:1;overflow:auto;margin:0;padding:10px 12px;font:12px/1.5 var(--mono);color:var(--term-ink);white-space:pre-wrap;word-break:break-word}
+#log .t{color:#6f8c96;margin-right:8px}
+#log .err{color:#ff8a80} #log .warn{color:#f2c46a} #log .ok{color:#7fdc9d} #log .cmd{color:#7cc7ff}
+#cmdform{display:flex;gap:8px;padding:8px 12px;border-top:1px solid #ffffff18}
+#cmdform input{flex:1;background:#0000;color:var(--term-ink);border-color:#ffffff30}
+.hint{font-size:12px;color:var(--mute);margin-top:8px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Food Sensor Console</h1>
+  <span id="pBroker" class="pill off">broker: putus</span>
+  <span id="pDev" class="pill off">alat: offline</span>
+</header>
+
+<main>
+<div class="col">
+  <section id="login">
+    <h2>Koneksi broker</h2>
+    <label for="url">WebSocket URL</label>
+    <input id="url" type="text" placeholder="wss://xxxx.s1.eu.hivemq.cloud:8884/mqtt">
+    <label for="user">Username (akun web)</label><input id="user" type="text" autocomplete="username">
+    <label for="pass">Password</label><input id="pass" type="password" autocomplete="current-password">
+    <label for="base">Topik dasar</label><input id="base" type="text" value="foodsensor/FoodSensor-01">
+    <label class="chk"><input id="remember" type="checkbox"> Ingat di browser ini</label>
+    <div class="row" style="margin-top:12px"><button id="btnConn" class="primary">Sambungkan</button></div>
+  </section>
+
+  <section>
+    <h2>Kontrol</h2>
+    <div class="row">
+      <button id="bStart" class="primary" data-c="start">Mulai ambil data</button>
+      <button id="bStop" data-c="stop">Stop</button>
+      <button id="bCap" data-c="capture">Ambil foto</button>
+      <button id="bWarm" data-c="warmup">Warm-up TCS</button>
+    </div>
+    <label for="iv">Interval ambil data (detik, 10–3600)</label>
+    <div class="row"><input id="iv" type="number" min="10" max="3600" value="30" style="width:110px"><button id="bIv">Terapkan</button></div>
+    <label>Kalibrasi warna (tiap sesi)</label>
+    <div class="row"><button id="bCalW">Kalibrasi WHITE</button><button id="bCalD">Kalibrasi DARK</button></div>
+    <p class="hint">WHITE = kertas putih matte, DARK = kain hitam, diletakkan di posisi sampel. Butuh sekitar 35 detik.</p>
+    <p class="hint">Urutan: nyalakan alat (warm-up TCS otomatis ~3–15 dtk → Siap) → (opsional) kalibrasi WHITE/DARK → klik Mulai ambil data. Foto membran diambil otomatis di Raspberry Pi tiap selesai scan.</p>
+  </section>
+
+  <section>
+    <h2>Status alat</h2>
+    <div class="state" id="state">—</div>
+    <div class="bar"><i id="prog"></i></div>
+    <div class="kv" id="kv"></div>
+  </section>
+
+  <section>
+    <h2>Update firmware (OTA)</h2>
+    <div class="state" id="otaState" style="font-size:18px">—</div>
+    <div class="bar"><i id="otaProg"></i></div>
+    <div class="kv" id="otaKv"></div>
+  </section>
+
+  <section>
+    <h2>Pembacaan terakhir</h2>
+    <div class="ph"><div class="n" id="phv">–</div><div class="sw" id="sw"></div><span class="badge" id="stat">–</span></div>
+    <div class="kv" id="dkv"></div>
+  </section>
+</div>
+
+<div class="col">
+  <div id="term">
+    <div class="tb"><b>Serial monitor</b>
+      <label class="chk" style="margin:0"><input id="auto" type="checkbox" checked> auto-scroll</label>
+      <button id="bClear">Bersihkan</button><button id="bDl">Unduh .txt</button></div>
+    <pre id="log"></pre>
+    <form id="cmdform"><input id="cmdin" type="text" placeholder="perintah manual, mis. interval=60" autocomplete="off"><button>Kirim</button></form>
+  </div>
+</div>
+</main>
+
+<script>
+const $=id=>document.getElementById(id);
+const LS='foodsensorConsole';
+let client=null, base='', devOnline=false, st={}, stAt=0, lines=[];
+
+// ---------- simpan/muat kredensial ----------
+try{const s=JSON.parse(localStorage.getItem(LS)||'null');
+  if(s){$('url').value=s.url||'';$('user').value=s.user||'';$('pass').value=s.pass||'';$('base').value=s.base||$('base').value;$('remember').checked=true;}}catch(e){}
+
+// ---------- log ----------
+function addLog(text,cls){
+  const ts=new Date().toLocaleTimeString('id-ID',{hour12:false});
+  lines.push(ts+'  '+text); if(lines.length>5000) lines.shift();
+  const d=document.createElement('div');
+  if(!cls){cls=/\[ERROR\]|GAGAL|ERROR/.test(text)?'err':/WARNING|PENUH/.test(text)?'warn':/\[OK\]|\(OK\)|Terhubung|Terkirim|selesai|Foto tersimpan/.test(text)?'ok':/^\[(CMD|REMOTE|READY|RUN|CAM|TCS)\]/.test(text)?'cmd':'';}
+  const t=document.createElement('span');t.className='t';t.textContent=ts;
+  const m=document.createElement('span');m.className=cls;m.textContent=text;
+  d.append(t,m);
+  const log=$('log'); log.appendChild(d);
+  while(log.childElementCount>1000) log.removeChild(log.firstChild);
+  if($('auto').checked) log.scrollTop=log.scrollHeight;
+}
+$('bClear').onclick=()=>{$('log').textContent='';lines=[]};
+$('bDl').onclick=()=>{const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([lines.join('\n')],{type:'text/plain'}));
+  a.download='serial-log-'+new Date().toISOString().replace(/[:.]/g,'-')+'.txt';a.click();URL.revokeObjectURL(a.href)};
+
+// ---------- koneksi ----------
+function setPill(el,txt,on){el.textContent=txt;el.className='pill '+(on?'on':'off')}
+$('btnConn').onclick=()=>{
+  if(client){client.end(true);client=null;}
+  const url=$('url').value.trim(); base=$('base').value.trim().replace(/\/+$/,'');
+  if(!url||!base){addLog('[WEB] Isi URL dan topik dasar.','warn');return;}
+  if($('remember').checked) localStorage.setItem(LS,JSON.stringify({url,user:$('user').value,pass:$('pass').value,base}));
+  else localStorage.removeItem(LS);
+  addLog('[WEB] Menyambung ke broker...','cmd');
+  client=mqtt.connect(url,{username:$('user').value,password:$('pass').value,
+    clientId:'web-'+Math.random().toString(16).slice(2,10),reconnectPeriod:3000,connectTimeout:8000});
+  client.on('connect',()=>{setPill($('pBroker'),'broker: tersambung',true);addLog('[WEB] Terhubung ke broker.','ok');
+    client.subscribe([base+'/log',base+'/status',base+'/data',base+'/online',base+'/ota'],{qos:0});
+    client.publish(base+'/cmd','status');});
+  client.on('close',()=>{setPill($('pBroker'),'broker: putus',false);setDev(false)});
+  client.on('error',e=>addLog('[WEB] Error: '+e.message,'err'));
+  client.on('message',(t,p)=>onMsg(t.slice(base.length+1),p.toString()));
+};
+function send(c){ if(!client||!client.connected){addLog('[WEB] Belum terhubung ke broker.','warn');return;}
+  client.publish(base+'/cmd',c,{qos:1}); addLog('[WEB] Kirim perintah: '+c,'cmd'); }
+document.querySelectorAll('[data-c]').forEach(b=>b.onclick=()=>send(b.dataset.c));
+$('bCalW').onclick=()=>{if(confirm('Pastikan KERTAS PUTIH matte sudah di posisi sampel. Mulai kalibrasi WHITE?'))send('calwhite')};
+$('bCalD').onclick=()=>{if(confirm('Pastikan KAIN HITAM sudah di posisi sampel. Mulai kalibrasi DARK?'))send('caldark')};
+$('bIv').onclick=()=>send('interval='+Math.max(10,Math.min(3600,parseInt($('iv').value)||30)));
+$('cmdform').onsubmit=e=>{e.preventDefault();const v=$('cmdin').value.trim();if(v){send(v);$('cmdin').value=''}};
+
+// ---------- pesan masuk ----------
+function setDev(on){devOnline=on;setPill($('pDev'),on?'alat: online':'alat: offline',on);updateBtns();}
+function onMsg(topic,msg){
+  if(topic==='log') addLog(msg);
+  else if(topic==='online') setDev(msg==='online');
+  else if(topic==='status'){try{st=JSON.parse(msg);stAt=Date.now();renderStatus();}catch(e){}}
+  else if(topic==='data'){try{renderData(JSON.parse(msg));}catch(e){}}
+  else if(topic==='ota'){try{renderOta(JSON.parse(msg));}catch(e){}}
+}
+const NAMES={READY:'Siap',RUN:'Mengambil data',CAL:'Kalibrasi warna'};
+function fmt(s){s=Math.max(0,Math.round(s));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')}
+function kv(el,rows){el.replaceChildren();rows.forEach(([k,v])=>{const a=document.createElement('b'),b=document.createElement('span');a.textContent=k;b.textContent=v;el.append(a,b)})}
+function renderStatus(){
+  $('state').textContent=NAMES[st.state]||st.state||'—';
+  if(st.interval_s) $('iv').placeholder=st.interval_s;
+  kv($('kv'),[
+    ['Interval',st.interval_s+' dtk'],
+    ['TCS34725 Warm-up',st.tcs_warm?'siap':'belum'],
+    ['BME280',st.bme_ok?'terdeteksi':'tidak ada'],
+    ['Buffer',st.buffer+' entri'],
+    ['WiFi RSSI',st.rssi+' dBm'],
+    ['Indikator','A – bunga telang'+(st.provisional?' · tabel sementara':'')],
+    ['DARK/WHITE',st.cal_custom?'hasil rekalibrasi alat':'bawaan lab'],
+    ['Free heap',Math.round(st.heap/1024)+' KB'],
+    ['Uptime',fmt(st.uptime_s)]
+  ]);
+  updateBtns(); tick();
+}
+function tick(){
+  $('prog').style.width=(st.state==='READY'||st.state==='RUN')?'100%':(st.state==='CAL'?'50%':'0%');
+}
+function updateBtns(){
+  const s=st.state,on=devOnline;
+  $('bStart').disabled=!(on&&s==='READY');
+  $('bStop').disabled=!(on&&['RUN','CAL'].includes(s));
+  $('bCap').disabled=!on;
+  $('bWarm').disabled=!(on&&['READY','RUN'].includes(s));
+  $('bIv').disabled=!on;
+  $('bCalW').disabled=$('bCalD').disabled=!(on&&['READY','RUN'].includes(s));
+}
+const OTA_NAMES={idle:'Siap menerima update',starting:'Memulai update',uploading:'Mengunggah firmware',success:'Berhasil, alat restart',error:'Gagal'};
+function renderOta(o){
+  const p=Math.max(0,Math.min(100,Number(o.progress)||0));
+  $('otaState').textContent=(OTA_NAMES[o.state]||o.state||'—')+(o.state==='uploading'?'  '+p+'%':'');
+  $('otaState').style.color=o.state==='error'?'var(--bad)':o.state==='success'?'var(--ok)':'';
+  $('otaProg').style.width=(o.state==='success'?100:p)+'%';
+  kv($('otaKv'),[['Keterangan',o.detail||'–']]);
+}
+function renderData(d){
+  const basa=Number(d.pH)>=8;
+  const n=$('phv');
+  n.textContent=basa?'basa (≥8)':Number(d.pH).toFixed(2);
+  n.className='n'+(basa?' txt':'');
+  n.title=basa?'angka kasar: '+Number(d.pH).toFixed(2):'';
+  $('sw').style.background=`rgb(${d.R},${d.G},${d.B})`;
+  const b=$('stat');
+  b.textContent=d.status==='RAGU'?(d.cand&&d.cand!=='-'&&d.cand!=='OUT'?'RAGU · '+d.cand:'RAGU'):d.status;
+  b.style.color=d.status==='FRESH'?'var(--ok)':d.status==='CAUTION'?'var(--warn)':d.status==='ROTTEN'?'var(--bad)':d.status==='RAGU'?'var(--doubt)':'var(--mute)';
+  const lch=d.L!=null?`${Number(d.L).toFixed(1)} / ${Number(d.C).toFixed(1)} / ${Number(d.h).toFixed(1)}°`:'–';
+  kv($('dkv'),[
+    ['CIELCh (L* / C* / h*)',lch],
+    ['RGB kalibrasi',d.R+', '+d.G+', '+d.B],
+    ['Raw RGBC',[d.rawR,d.rawG,d.rawB,d.rawC].join(', ')],
+    ['Keyakinan / C:Cref',d.conf==null?'–':d.conf+' · C/Cref '+d.near_de],
+    ['Suhu / RH / Tekanan',d.temp_c==null?'–':d.temp_c+' °C · '+d.rh_pct+' % · '+(d.pressure_hpa==null?'–':d.pressure_hpa+' hPa')],
+    ['Keterangan',d.meaning]
+  ]);
+}
+updateBtns();
+</script>
+</body>
+</html>

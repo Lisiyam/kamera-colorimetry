@@ -1,0 +1,2 @@
+# Pastikan semua shell script untuk Raspberry Pi selalu memakai LF (bukan CRLF)
+*.sh text eol=lf

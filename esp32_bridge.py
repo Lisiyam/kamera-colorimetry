@@ -12,7 +12,7 @@ Menyediakan:
 2. Esp32SerialBridge:
    - Listener background thread untuk kabel USB Serial dari ESP32-S3 (Opsi 3).
    - Auto-detect port ESP32 (`--serial auto`) dan auto-reconnect jika kabel dicabut/pasang.
-   - Membuka port tanpa memicu auto-reset DTR/RTS (agar preheat MEMS 5 menit tidak terulang).
+   - Membuka port tanpa memicu auto-reset DTR/RTS pada board ESP32-S3.
    - Mendukung protokol baris:
        ESP32 -> Raspi : @@CAM_CAPTURE:<json_sensor_data>
        Raspi -> ESP32 : @@CAM_OK:<filename> | @@CAM_DUP:<filename> | @@CAM_ERR:<pesan>
@@ -490,7 +490,7 @@ class Esp32SerialBridge:
         # atau dibungkus {"filename": ..., "sensor_data": {...}}
         sensor_data = payload.get("sensor_data") if isinstance(payload.get("sensor_data"), dict) else None
         if sensor_data is None and any(
-            k in payload for k in ("id", "pH", "status", "rawR", "nh3_adc", "temp_c")
+            k in payload for k in ("id", "pH", "status", "rawR", "R", "temp_c")
         ):
             sensor_data = payload
 

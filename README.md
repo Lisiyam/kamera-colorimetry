@@ -124,7 +124,7 @@ python3 camera_web.py --serial off
 
 ### Opsi 3 — Kabel USB Serial (100% Offline)
 - Colokkan kabel **USB data** dari port USB-A Raspberry Pi 5 ke port USB-C berlabel **UART** pada board **ESP32-S3-DevKitC-1**.
-- Pastikan adaptor Raspberry Pi 5 cukup kuat (**5V 5A**), dan sensor (TCS34725, ADS1115, MEMS) tetap disuplai dari **power supply eksternal 5V → 3.3V dengan GND disatukan**.
+- Pastikan adaptor Raspberry Pi 5 cukup kuat (**5V 5A**), dan sensor (TCS34725 GY-33 & BME280) disuplai stabil dengan **GND disatukan** ke ESP32-S3.
 - Di firmware ESP32-S3 (`include/iot_config.h`), pastikan `#define ENABLE_CAM_SERIAL 1`.
 - Protokol baris USB Serial (otomatis dipisahkan dari MQTT `/log` dan membuka port tanpa auto-reset DTR/RTS):
   - ESP32 → Raspi: `@@CAM_CAPTURE:<json_sensor_data>`
@@ -134,8 +134,8 @@ python3 camera_web.py --serial off
 - Foto membran disimpan otomatis dengan nama berisi timestamp, ID pengukuran, estimasi pH, dan status, misalnya:
   `captures/20261221_140530_FoodSensor-01-3-10_pH6_42_CAUTION.png`
 - File sidecar `.json` menyertakan metadata kamera **dan** objek `sensor_data` lengkap dari ESP32-S3.
-- File **`captures/capture_log.csv`** mencatat tabel gabungan seluruh foto + data TCS34725, MEMS NH3/H2S, dan BME280 (bisa langsung diunduh dari Web UI).
-- Untuk mengambil foto secara manual dari ESP32-S3, kirim perintah `capture` lewat Serial Monitor atau dashboard MQTT.
+- File **`captures/capture_log.csv`** mencatat tabel gabungan seluruh foto + data TCS34725 (pH, status, CIELCh, RGB/raw) dan BME280 (suhu, RH, tekanan) — bisa langsung diunduh dari Web UI.
+- Untuk mengambil foto secara manual dari ESP32-S3, kirim perintah `capture` lewat Serial Monitor atau dashboard MQTT (`remote_dashboard_kalibrasi1.1.html`).
 
 ### Mode B: Live Preview Desktop (Jendela OpenCV di Monitor Pi 5)
 ```bash
@@ -179,10 +179,36 @@ python3 camera_web.py --mock
 
 ---
 
-## 5. Struktur File
+## 5. Mode Headless (Auto-Start Tanpa Monitor & Safe Shutdown)
+
+Agar Raspberry Pi 5 **otomatis menjalankan `camera_web.py` setiap kali dicolok listrik** (tanpa monitor, keyboard, maupun terminal), jalankan installer berikut **1 kali saja** di Raspberry Pi 5:
+
+```bash
+chmod +x install_autostart.sh uninstall_autostart.sh
+./install_autostart.sh
+```
+
+Yang dikerjakan otomatis oleh `install_autostart.sh`:
+1. Menambahkan user ke grup `video` (kamera) dan `dialout` (USB Serial ESP32-S3).
+2. Mendaftarkan dan mengaktifkan service `systemd` **`freshscan-camera.service`** (`camera_web.py --serial auto` dengan `Restart=always` bila terjadi gangguan).
+3. Memasang aturan `sudoers` terbatas khusus `poweroff`/`reboot` agar tombol **Matikan Raspi (Safe Shutdown)** dan **Reboot Raspi** di halaman web `camera_web.py` bekerja langsung dari browser laptop/HP.
+
+Perintah pemantauan service (opsional via SSH):
+```bash
+sudo systemctl status freshscan-camera
+journalctl -u freshscan-camera -f
+sudo systemctl restart freshscan-camera
+./uninstall_autostart.sh   # bila ingin menonaktifkan auto-start
+```
+
+---
+
+## 6. Struktur File
 - `camera_controller.py` — Modul inti pengontrol Picamera2 (thread-safe, capture JPG/PNG/DNG, live controls, metadata JSON & log CSV).
 - `esp32_bridge.py` — Koordinator integrasi Dual-Mode ESP32-S3 (deduplikasi `entry_id` + listener USB Serial anti-auto-reset).
-- `camera_web.py` — Server Web Live Stream, Control Panel, HTTP API `/api/capture`, & panel status ESP32-S3.
+- `camera_web.py` — Server Web Live Stream, Control Panel, HTTP API `/api/capture`, panel status ESP32-S3, & Safe Shutdown/Reboot.
+- `remote_dashboard_kalibrasi1.1.html` — Dashboard Web MQTT untuk kontrol ESP32-S3 (TCS34725 + BME280 + tombol `Ambil foto` & `Warm-up TCS`).
+- `install_autostart.sh` / `uninstall_autostart.sh` — Installer & uninstaller auto-start `systemd` + izin Safe Shutdown untuk mode headless.
 - `camera_desktop.py` — Aplikasi desktop live preview OpenCV.
 - `camera_cli.py` — Utilitas CLI untuk foto tunggal & timelapse.
 - `camera_config.json` — File konfigurasi default yang bisa diedit manual maupun disimpan dari UI.
