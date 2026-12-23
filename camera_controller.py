@@ -1021,7 +1021,12 @@ class CameraController:
                     auto_level_exposure=True,
                 )
             finally:
-                # Selalu pulihkan stream preview agar kamera tidak berhenti bila gagal
+                # Pastikan kamera benar-benar berhenti sebelum reconfigure preview kembali
+                try:
+                    if self._picam2 is not None:
+                        self._picam2.stop()
+                except Exception:
+                    pass
                 try:
                     self._configure_and_start_locked()
                 except Exception:

@@ -878,15 +878,18 @@ def capture_raw_flatfield_from_picam2(
     """
     from libcamera import Transform  # type: ignore
 
-    mode = select_full_raw_sensor_mode(picam2)
-    mode_w, mode_h = mode["size"]
-    bit_depth = mode["bit_depth"]
-    unpacked_fmt = mode["unpacked"]
-
+    # WAJIB hentikan kamera SEBELUM membaca picam2.sensor_modes maupun memanggil configure()!
+    # Di Picamera2, properti sensor_modes memanggil configure() secara internal pada akses pertama,
+    # sehingga akan melempar "Camera must be stopped before configuring" jika stream masih aktif.
     try:
         picam2.stop()
     except Exception:
         pass
+
+    mode = select_full_raw_sensor_mode(picam2)
+    mode_w, mode_h = mode["size"]
+    bit_depth = mode["bit_depth"]
+    unpacked_fmt = mode["unpacked"]
 
     preview_w = 640
     preview_h = max(240, int(round(preview_w * (mode_h / max(mode_w, 1)))))
@@ -895,20 +898,25 @@ def capture_raw_flatfield_from_picam2(
     # Utamakan format unpacked (bit-exact 16-bit di Pi 5); fallback ke default raw bila ditolak
     cfg = None
     last_err: Optional[Exception] = None
-    candidate_raw_specs = [
-        {"format": unpacked_fmt, "size": (mode_w, mode_h)},
-        {"size": (mode_w, mode_h)},
-        {},
+    candidate_configs: List[Tuple[Dict[str, Any], Optional[Dict[str, Any]]]] = [
+        ({"format": unpacked_fmt, "size": (mode_w, mode_h)}, {"output_size": (mode_w, mode_h), "bit_depth": bit_depth}),
+        ({"size": (mode_w, mode_h)}, {"output_size": (mode_w, mode_h), "bit_depth": bit_depth}),
+        ({}, {"output_size": (mode_w, mode_h), "bit_depth": bit_depth}),
+        ({}, None),
     ]
-    for raw_spec in candidate_raw_specs:
+    for raw_spec, sensor_spec in candidate_configs:
         try:
-            cfg = picam2.create_still_configuration(
-                main={"format": "RGB888", "size": (preview_w, preview_h)},
-                raw=raw_spec,
-                sensor={"output_size": (mode_w, mode_h), "bit_depth": bit_depth},
-                transform=Transform(hflip=0, vflip=0),
-                buffer_count=2,
-            )
+            if getattr(picam2, "started", False):
+                picam2.stop()
+            kwargs: Dict[str, Any] = {
+                "main": {"format": "RGB888", "size": (preview_w, preview_h)},
+                "raw": raw_spec,
+                "transform": Transform(hflip=0, vflip=0),
+                "buffer_count": 2,
+            }
+            if sensor_spec is not None:
+                kwargs["sensor"] = sensor_spec
+            cfg = picam2.create_still_configuration(**kwargs)
             picam2.configure(cfg)
             break
         except Exception as exc:
