@@ -107,6 +107,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", default="camera_config.json", help="File konfigurasi JSON")
     parser.add_argument("--width", type=int, default=None, help="Override lebar preview")
     parser.add_argument("--height", type=int, default=None, help="Override tinggi preview")
+    parser.add_argument(
+        "--tuning-file",
+        default=None,
+        help="File tuning libcamera JSON ('auto', 'default', atau path file .json)",
+    )
     parser.add_argument("--mock", action="store_true", help="Mode simulasi tanpa kamera fisik")
     return parser.parse_args()
 
@@ -118,6 +123,8 @@ def main() -> None:
         cfg.camera_index = args.camera
     if args.width and args.height:
         cfg.preview_size = [args.width, args.height]
+    if args.tuning_file is not None:
+        cfg.tuning_file = args.tuning_file
 
     controller = CameraController(config=cfg, config_path=args.config, mock=args.mock)
     controller.start(start_grabber=True)

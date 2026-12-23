@@ -28,5 +28,6 @@
   "output_dir": "captures",
   "filename_prefix": "photo",
   "show_roi_overlay": false,
-  "roi_size_px": 100
+  "roi_size_px": 100,
+  "tuning_file": "auto"
 }

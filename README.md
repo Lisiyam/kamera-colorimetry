@@ -179,7 +179,45 @@ python3 camera_web.py --mock
 
 ---
 
-## 5. Mode Standalone 100% Offline (Access Point + Database SQLite + Headless Auto-Start)
+## 5. Kalibrasi Lens Shading (Hilangkan Tepi Pink / Vignetting Warna)
+
+Modul kamera pihak ketiga berlensa wide-angle / fisheye (seperti **HBV OV5647** atau **IMX219**) sering menghasilkan gambar dengan **bagian tengah agak hijau/cyan dan pinggiran/tepi berwarna pink/magenta** di Raspberry Pi 5. Penyebabnya adalah tabel **ALSC (Automatic Lens Shading Correction)** bawaan sistem (`/usr/share/libcamera/ipa/rpi/pisp/*.json`) dikalibrasi untuk lensa resmi Raspberry Pi, bukan lensa wide-angle pihak ketiga.
+
+Proyek ini menyediakan kalibrasi ALSC otomatis langsung dari data **RAW Bayer 16-bit** untuk membentuk tabel `rpi.alsc` (`32x32` untuk Raspberry Pi 5 PiSP, atau `16x12` untuk Pi 4 VC4) ke file `camera_tuning_custom.json`:
+
+### Cara 1 — Langsung dari Web UI (1 Klik, Paling Mudah)
+1. Buka Web Control Panel (`http://<IP-RASPI>:8000` atau `http://192.168.4.1:8000`) → masuk ke tab **2. Kamera & Galeri**.
+2. Letakkan **kertas putih matte polos** memenuhi seluruh pandangan kamera dengan lampu/LED menyala merata.
+3. Pada panel **0. Kalibrasi Lens Shading (Hilangkan Tepi Pink)**, klik **Kalibrasi dari Kertas Putih**.
+4. Server akan menangkap 5 frame RAW Bayer, membuat `camera_tuning_custom.json`, lalu otomatis memuat ulang ISP kamera (~3 detik). Tepi pink akan hilang langsung di hardware ISP pada 30 FPS.
+
+### Cara 2 — Lewat Terminal Raspberry Pi 5 (`calibrate_camera.py`)
+```bash
+cd ~/kamera-colorimetry
+# Jika service Web UI berjalan di background, hentikan sementara:
+sudo systemctl stop freshscan-camera
+
+# Arahkan kamera ke kertas putih polos merata, lalu jalankan kalibrasi:
+python3 calibrate_camera.py
+
+# Uji langsung di layar Pi 5 dengan rpicam-hello:
+rpicam-hello --tuning-file camera_tuning_custom.json
+
+# Jalankan kembali service Web UI (otomatis memuat camera_tuning_custom.json):
+sudo systemctl start freshscan-camera
+```
+
+Opsi tambahan `calibrate_camera.py`:
+- `--luminance-strength 1.0` — perataan kecerahan sudut 100% (default `0.85`).
+- `--adaptive` — aktifkan ALSC adaptif (`n_iter=100`); default adalah **statis (`n_iter=0`)** agar warna membran kolorimetri tidak bergeser saat pengukuran.
+- `--flat-alsc` — buat tabel ALSC netral (semua `1.0`) untuk diagnosa optik.
+- `--reset` — hapus `camera_tuning_custom.json` dan kembali ke tuning bawaan sistem.
+
+> Selama `camera_config.json` bernilai `"tuning_file": "auto"`, seluruh script (`camera_web.py`, `camera_desktop.py`, `camera_cli.py`) akan **otomatis** memakai `camera_tuning_custom.json` jika tersedia.
+
+---
+
+## 6. Mode Standalone 100% Offline (Access Point + Database SQLite + Headless Auto-Start)
 
 Raspberry Pi 5 dapat berjalan sebagai **server & database pusat 100% offline** tanpa internet, tanpa router lab, dan tanpa monitor:
 - **WiFi Access Point bawaan:** SSID **`FreshScan-Colorimetry`**, Password **`colorimetry!`**, IP statis **`192.168.4.1`**.
@@ -212,8 +250,10 @@ Setelah aktif:
 
 ---
 
-## 6. Struktur File
-- `camera_controller.py` — Modul inti pengontrol Picamera2 (thread-safe, capture JPG/PNG/DNG, live controls, metadata JSON & log CSV).
+## 7. Struktur File
+- `camera_controller.py` — Modul inti pengontrol Picamera2 (thread-safe, capture JPG/PNG/DNG, live controls, custom tuning ALSC, metadata JSON & log CSV).
+- `lens_calibration.py` — Engine kalibrasi Lens Shading (ALSC) Pi 5 PiSP (32×32) & Pi 4 VC4 (16×12) dari RAW Bayer + pengukur keseragaman warna tepi vs tengah.
+- `calibrate_camera.py` — Utilitas CLI kalibrasi otomatis kertas putih + verifikasi Sebelum vs Sesudah (`camera_tuning_custom.json`).
 - `data_store.py` — Database lokal SQLite (`freshscan.db`), manajemen Sesi Pengujian, & export CSV/ZIP paket lengkap.
 - `esp32_bridge.py` — Bridge USB Serial 2 arah & koordinator deduplikasi `entry_id` + status/log live ESP32-S3.
 - `camera_web.py` — Server Web Control Panel Terpadu 4-Tab (Kontrol ESP32, Kamera/Galeri, Data/Unduh, Sistem Raspi).

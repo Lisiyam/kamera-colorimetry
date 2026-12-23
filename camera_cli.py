@@ -63,6 +63,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--hflip", action="store_true", help="Aktifkan flip horizontal")
     parser.add_argument("--vflip", action="store_true", help="Aktifkan flip vertikal")
     parser.add_argument("--zoom", type=float, default=None, help="Digital zoom (1.0 - 4.0)")
+    parser.add_argument(
+        "--tuning-file",
+        default=None,
+        help="File tuning libcamera JSON ('auto', 'default', atau path file .json)",
+    )
     parser.add_argument("--mock", action="store_true", help="Mode simulasi tanpa kamera fisik")
     return parser.parse_args()
 
@@ -101,6 +106,8 @@ def apply_cli_overrides(cfg: CameraConfig, args: argparse.Namespace) -> CameraCo
         cfg.vflip = True
     if args.zoom is not None:
         cfg.zoom = args.zoom
+    if args.tuning_file is not None:
+        cfg.tuning_file = args.tuning_file
     return cfg.normalize()
 
 

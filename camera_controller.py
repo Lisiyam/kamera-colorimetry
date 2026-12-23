@@ -26,6 +26,24 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from lens_calibration import (
+    DEFAULT_CUSTOM_TUNING_NAME,
+    build_calibrated_tuning,
+    capture_raw_flatfield_from_picam2,
+    compute_alsc_tables,
+    create_mock_base_tuning,
+    detect_alsc_grid_size,
+    detect_rpi_target,
+    extract_bayer_channels,
+    generate_mock_shaded_bayer,
+    get_base_black_level,
+    load_base_tuning,
+    load_tuning_meta,
+    measure_frame_color_uniformity,
+    save_tuning_and_meta,
+    tuning_meta_path,
+)
+
 # Import Picamera2 / libcamera secara aman agar modul tetap bisa dijalankan
 # dalam mode --mock di PC Windows/Linux tanpa Raspberry Pi.
 try:
@@ -205,6 +223,7 @@ class CameraConfig:
     filename_prefix: str = "photo"
     show_roi_overlay: bool = False
     roi_size_px: int = 100
+    tuning_file: str = "auto"  # "auto" (pakai camera_tuning_custom.json jika ada), "default", atau path .json
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -250,6 +269,8 @@ class CameraConfig:
         self.filename_prefix = _sanitize_prefix(self.filename_prefix)
         self.show_roi_overlay = bool(self.show_roi_overlay)
         self.roi_size_px = int(_clamp(int(self.roi_size_px), 10, 400))
+        tf = str(self.tuning_file if self.tuning_file is not None else "auto").strip()
+        self.tuning_file = tf or "auto"
         return self
 
     @classmethod
@@ -461,6 +482,64 @@ class CameraController:
         }
         self._scaler_crop_max: Tuple[int, int, int, int] = (0, 0, 2592, 1944)
         self._mock_t0 = time.monotonic()
+        self._active_tuning_path: Optional[Path] = None
+        self._active_tuning_meta: Optional[Dict[str, Any]] = None
+
+    def _app_base_dir(self) -> Path:
+        try:
+            return self.config_path.resolve().parent
+        except Exception:
+            return Path(__file__).resolve().parent
+
+    def default_custom_tuning_path(self) -> Path:
+        return self._app_base_dir() / DEFAULT_CUSTOM_TUNING_NAME
+
+    def _resolve_tuning_path(self, detected_model: Optional[str] = None) -> Optional[Path]:
+        spec = str(self.config.tuning_file or "auto").strip()
+        low = spec.lower()
+        if low in ("", "default", "none", "off"):
+            return None
+
+        if low == "auto":
+            candidate = self.default_custom_tuning_path()
+            if not candidate.is_file():
+                return None
+            meta = load_tuning_meta(candidate)
+            if (
+                meta
+                and detected_model
+                and not self.mock
+                and str(meta.get("model", "")).strip().lower()
+                and str(meta.get("model", "")).strip().lower() != str(detected_model).strip().lower()
+            ):
+                print(
+                    f"[TUNING] Abaikan {candidate.name}: dikalibrasi untuk '{meta.get('model')}', "
+                    f"sedangkan kamera aktif '{detected_model}'."
+                )
+                return None
+            return candidate
+
+        p = Path(spec)
+        if not p.is_absolute():
+            p = self._app_base_dir() / p
+        return p if p.is_file() else None
+
+    def get_tuning_status(self) -> Dict[str, Any]:
+        custom_path = self.default_custom_tuning_path()
+        active_path = self._active_tuning_path
+        meta = self._active_tuning_meta
+        if active_path is None and custom_path.is_file() and self.mock and self.config.tuning_file.lower() == "auto":
+            active_path = custom_path
+            meta = load_tuning_meta(custom_path)
+        return {
+            "active": active_path is not None,
+            "mode": "calibrated" if active_path is not None else "default",
+            "config_value": self.config.tuning_file,
+            "active_file": active_path.name if active_path is not None else None,
+            "active_path": str(active_path) if active_path is not None else None,
+            "custom_file_exists": custom_path.is_file(),
+            "meta": copy.deepcopy(meta) if isinstance(meta, dict) else None,
+        }
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -513,12 +592,16 @@ class CameraController:
         self.stop()
 
     def _init_mock_camera(self) -> None:
+        tuning_path = self._resolve_tuning_path(detected_model="ov5647")
+        self._active_tuning_path = tuning_path
+        self._active_tuning_meta = load_tuning_meta(tuning_path) if tuning_path else None
         self.camera_info = {
             "model": "MOCK-HBV-OV5647 (Simulasi)",
             "sensor_resolution": [2592, 1944],
             "camera_index": self.config.camera_index,
             "mock": True,
             "has_autofocus": False,
+            "tuning_file": tuning_path.name if tuning_path else "default",
         }
         self._scaler_crop_max = (0, 0, 2592, 1944)
 
@@ -541,7 +624,35 @@ class CameraController:
                 f"Kamera terdeteksi: {len(detected)} (indeks 0..{len(detected) - 1})."
             )
 
-        self._picam2 = Picamera2(camera_num=self.config.camera_index)
+        detected_model = str(detected[self.config.camera_index].get("Model", "unknown")).strip().lower()
+        tuning_path = self._resolve_tuning_path(detected_model=detected_model)
+        tuning_dict: Optional[Dict[str, Any]] = None
+        self._active_tuning_path = None
+        self._active_tuning_meta = None
+
+        if tuning_path is not None:
+            try:
+                with tuning_path.open("r", encoding="utf-8") as fh:
+                    loaded_tuning = json.load(fh)
+                if isinstance(loaded_tuning, dict) and (
+                    "algorithms" in loaded_tuning or "rpi.alsc" in loaded_tuning
+                ):
+                    tuning_dict = loaded_tuning
+            except Exception as exc:
+                print(f"[TUNING] Gagal membaca {tuning_path}: {exc}. Kembali ke tuning default.")
+
+        if tuning_dict is not None:
+            try:
+                self._picam2 = Picamera2(camera_num=self.config.camera_index, tuning=tuning_dict)
+                self._active_tuning_path = tuning_path
+                self._active_tuning_meta = load_tuning_meta(tuning_path)
+                print(f"[TUNING] Memuat kalibrasi lens shading aktif: {tuning_path}")
+            except Exception as exc:
+                print(f"[TUNING] Gagal menerapkan {tuning_path}: {exc}. Kembali ke tuning default.")
+                self._picam2 = Picamera2(camera_num=self.config.camera_index)
+        else:
+            self._picam2 = Picamera2(camera_num=self.config.camera_index)
+
         props = self._picam2.camera_properties
         pixel_size = props.get("PixelArraySize", (2592, 1944))
         sensor_w, sensor_h = int(pixel_size[0]), int(pixel_size[1])
@@ -554,6 +665,7 @@ class CameraController:
             "mock": False,
             "has_autofocus": "AfMode" in self._picam2.camera_controls,
             "location": str(detected[self.config.camera_index].get("Location", "")),
+            "tuning_file": self._active_tuning_path.name if self._active_tuning_path else "default",
         }
         self._scaler_crop_max = (0, 0, sensor_w, sensor_h)
 
@@ -801,8 +913,210 @@ class CameraController:
         defaults = CameraConfig(
             camera_index=self.config.camera_index,
             output_dir=self.config.output_dir,
+            tuning_file=self.config.tuning_file,
         ).normalize()
         return self.update_config(defaults.to_dict())
+
+    def check_color_uniformity(self) -> Dict[str, Any]:
+        """Ukur keseragaman warna tengah vs tepi pada frame live terbaru."""
+        frame = self.get_latest_frame_bgr()
+        if frame is None:
+            raise RuntimeError("Belum ada frame kamera tersedia untuk diperiksa.")
+        return measure_frame_color_uniformity(frame)
+
+    def calibrate_lens_shading(
+        self,
+        luminance_strength: float = 0.85,
+        adaptive: bool = False,
+        num_frames: int = 5,
+        max_lum_gain: float = 3.5,
+        smooth: bool = True,
+    ) -> Dict[str, Any]:
+        """Kalibrasi ALSC (Lens Shading Correction) langsung dari frame RAW Bayer kertas putih.
+
+        Menghasilkan `camera_tuning_custom.json` sesuai sensor & arsitektur Pi (Pi 5 PiSP 32x32
+        atau Pi 4 VC4 16x12) untuk menghilangkan tepi pink/magenta secara permanen di hardware ISP.
+        """
+        lum_str = round(_clamp(float(luminance_strength), 0.0, 1.0), 3)
+        n_frames = int(_clamp(int(num_frames), 1, 15))
+        max_gain = round(_clamp(float(max_lum_gain), 1.2, 6.0), 2)
+        output_path = self.default_custom_tuning_path()
+
+        with self._lock:
+            if not self._running:
+                raise RuntimeError("Kamera belum dijalankan.")
+
+            if self.mock:
+                base_tuning = create_mock_base_tuning(model="ov5647", target="pisp")
+                grid_w, grid_h = detect_alsc_grid_size(base_tuning)
+                raw16, black_levels = generate_mock_shaded_bayer(
+                    width=1280, height=960, bayer_format="SGBRG10", black_level=4096.0
+                )
+                r_lin, gr_lin, gb_lin, b_lin = extract_bayer_channels(
+                    raw16, "SGBRG10", black_levels=black_levels
+                )
+                alsc_result = compute_alsc_tables(
+                    r_lin,
+                    gr_lin,
+                    gb_lin,
+                    b_lin,
+                    grid_w=grid_w,
+                    grid_h=grid_h,
+                    max_lum_gain=max_gain,
+                    smooth=smooth,
+                )
+                custom_tuning = build_calibrated_tuning(
+                    base_tuning=base_tuning,
+                    alsc_result=alsc_result,
+                    measured_ct=5000,
+                    luminance_strength=lum_str,
+                    adaptive=adaptive,
+                )
+                before_frame = self._latest_frame_bgr
+                before_metrics = (
+                    measure_frame_color_uniformity(before_frame)
+                    if before_frame is not None
+                    else None
+                )
+                meta_out = {
+                    "model": "ov5647",
+                    "target": "pisp",
+                    "mock": True,
+                    "grid_size": alsc_result["grid_size"],
+                    "mode": "adaptive" if adaptive else "static_colorimetry",
+                    "luminance_strength": lum_str,
+                    "raw_metrics": alsc_result["raw_metrics"],
+                    "before_uniformity": (
+                        {k: v for k, v in before_metrics.items() if k != "zones"}
+                        if before_metrics
+                        else None
+                    ),
+                }
+                saved_tuning, _ = save_tuning_and_meta(custom_tuning, output_path, meta_out)
+                self.config.tuning_file = "auto"
+                self._active_tuning_path = saved_tuning
+                self._active_tuning_meta = load_tuning_meta(saved_tuning)
+                self.camera_info["tuning_file"] = saved_tuning.name
+                return {
+                    "ok": True,
+                    "mock": True,
+                    "tuning_file": saved_tuning.name,
+                    "tuning_path": str(saved_tuning),
+                    "grid_size": alsc_result["grid_size"],
+                    "raw_metrics": alsc_result["raw_metrics"],
+                    "before_uniformity": meta_out["before_uniformity"],
+                    "requires_restart": False,
+                }
+
+            model = str(self.camera_info.get("model", "unknown")).strip().lower()
+            target = detect_rpi_target()
+            base_tuning, base_path = load_base_tuning(model, preferred_target=target)
+            grid_w, grid_h = detect_alsc_grid_size(base_tuning)
+
+            try:
+                cap = capture_raw_flatfield_from_picam2(
+                    self._picam2,
+                    num_frames=n_frames,
+                    warmup_s=0.6,
+                    auto_level_exposure=True,
+                )
+            finally:
+                # Selalu pulihkan stream preview agar kamera tidak berhenti bila gagal
+                try:
+                    self._configure_and_start_locked()
+                except Exception:
+                    pass
+
+            before_bgr = cap["before_bgr"]
+            before_metrics = measure_frame_color_uniformity(before_bgr)
+            try:
+                out_dir = Path(self.config.output_dir)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                save_bgr_image(before_bgr, out_dir / "cal_before_alsc.jpg", jpeg_quality=95)
+            except Exception:
+                pass
+
+            meta_raw = cap["metadata"]
+            bl_default = get_base_black_level(base_tuning, default=4096.0)
+            bl_vals = meta_raw.get("SensorBlackLevels")
+            measured_ct = int(meta_raw.get("ColourTemperature") or 5000)
+
+            r_lin, gr_lin, gb_lin, b_lin = extract_bayer_channels(
+                cap["raw_16bit"],
+                cap["bayer_format"],
+                black_levels=bl_vals,
+                default_black_level=bl_default,
+            )
+            alsc_result = compute_alsc_tables(
+                r_lin,
+                gr_lin,
+                gb_lin,
+                b_lin,
+                grid_w=grid_w,
+                grid_h=grid_h,
+                max_lum_gain=max_gain,
+                smooth=smooth,
+            )
+            custom_tuning = build_calibrated_tuning(
+                base_tuning=base_tuning,
+                alsc_result=alsc_result,
+                measured_ct=measured_ct,
+                luminance_strength=lum_str,
+                adaptive=adaptive,
+            )
+            meta_out = {
+                "model": model,
+                "target": str(base_tuning.get("target", target)),
+                "base_tuning_file": str(base_path) if base_path else "",
+                "grid_size": alsc_result["grid_size"],
+                "bayer_format": cap["bayer_format"],
+                "raw_size": cap["raw_size"],
+                "frames_averaged": cap["frames_averaged"],
+                "measured_ct": measured_ct,
+                "mode": "adaptive" if adaptive else "static_colorimetry",
+                "luminance_strength": lum_str,
+                "raw_metrics": alsc_result["raw_metrics"],
+                "before_uniformity": {
+                    k: v for k, v in before_metrics.items() if k != "zones"
+                },
+            }
+            saved_tuning, _ = save_tuning_and_meta(custom_tuning, output_path, meta_out)
+
+            if self.config.tuning_file.lower() in ("", "default", "none", "off"):
+                self.config.tuning_file = "auto"
+                try:
+                    self.save_config()
+                except Exception:
+                    pass
+
+            return {
+                "ok": True,
+                "mock": False,
+                "tuning_file": saved_tuning.name,
+                "tuning_path": str(saved_tuning),
+                "grid_size": alsc_result["grid_size"],
+                "raw_metrics": alsc_result["raw_metrics"],
+                "before_uniformity": meta_out["before_uniformity"],
+                "requires_restart": True,
+            }
+
+    def reset_lens_shading(self) -> Dict[str, Any]:
+        """Hapus file tuning lens shading kustom agar kamera kembali ke tuning bawaan sistem."""
+        with self._lock:
+            target = self.default_custom_tuning_path()
+            removed = False
+            for p in (target, tuning_meta_path(target)):
+                if p.exists():
+                    p.unlink()
+                    removed = True
+            self._active_tuning_path = None
+            self._active_tuning_meta = None
+            self.camera_info["tuning_file"] = "default"
+            return {
+                "ok": True,
+                "removed": removed,
+                "requires_restart": (not self.mock) and removed,
+            }
 
     def save_config(self, path: Optional[Path | str] = None) -> Path:
         with self._lock:
@@ -932,6 +1246,18 @@ class CameraController:
             gray = arr.mean(axis=2, keepdims=True)
             arr = gray + (arr - gray) * cfg.saturation
 
+        # Simulasikan efek tepi pink sebelum kalibrasi lens shading (hilang setelah kalibrasi)
+        if self._active_tuning_path is None:
+            my, mx = np.meshgrid(
+                np.linspace(-1.0, 1.0, height, dtype=np.float32),
+                np.linspace(-1.0, 1.0, width, dtype=np.float32),
+                indexing="ij",
+            )
+            r2 = np.clip(mx * mx + my * my, 0.0, 2.0)
+            arr[:, :, 2] *= 1.0 + 0.16 * r2  # R naik di pinggir -> pink
+            arr[:, :, 0] *= 1.0 + 0.09 * r2  # B naik sedikit di pinggir -> magenta
+            arr[:, :, 1] *= 1.0 - 0.08 * r2  # G turun di pinggir
+
         out = np.clip(arr, 0, 255).astype(np.uint8)
 
         if cfg.zoom > 1.01:
@@ -998,6 +1324,7 @@ class CameraController:
             "limits": self.control_limits,
             "awb_modes": list(AWB_MODES),
             "capture_formats": list(CAPTURE_FORMATS),
+            "tuning": self.get_tuning_status(),
             "live": {
                 "fps": fps,
                 "exposure_time": meta.get("ExposureTime"),

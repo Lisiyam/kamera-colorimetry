@@ -36,7 +36,7 @@ from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from camera_controller import CameraConfig, CameraController
 from data_store import DataStore
@@ -760,6 +760,35 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
 
         <aside class="controls-col">
+          <details class="section" open>
+            <summary>0. Kalibrasi Lens Shading (Hilangkan Tepi Pink)</summary>
+            <div class="section-body">
+              <div class="row-between">
+                <span style="font-size:0.8rem; color:var(--muted);">Status Tuning ISP</span>
+                <span id="alscStatusPill" class="pill">Default Sistem</span>
+              </div>
+              <p class="hint" style="margin-top:0;">
+                Arahkan kamera ke <strong>kertas putih matte polos</strong> memenuhi seluruh layar dengan lampu menyala, lalu klik kalibrasi agar tepi pink/magenta hilang di hardware ISP Pi 5.
+              </p>
+              <div class="field">
+                <div class="field-head"><label for="alscLumStrength">Perataan Kecerahan Tepi</label><span class="val" id="alscLumStrengthVal">0.85</span></div>
+                <input type="range" id="alscLumStrength" min="0.0" max="1.0" step="0.05" value="0.85" />
+              </div>
+              <label class="checkbox-row">
+                <input type="checkbox" id="alscStaticMode" checked />
+                Kunci ALSC Statis (n_iter=0, ideal untuk kolorimetri)
+              </label>
+              <div class="row">
+                <button id="btnCalAlsc" class="primary" style="flex:1;">Kalibrasi dari Kertas Putih</button>
+              </div>
+              <div class="row">
+                <button id="btnCheckAlsc" class="mini" style="flex:1;">Cek Tepi Pink Sekarang</button>
+                <button id="btnResetAlsc" class="mini danger">Reset Default</button>
+              </div>
+              <div id="alscDiagKv" class="kv" style="padding-top:8px; border-top:1px solid var(--border);"></div>
+            </div>
+          </details>
+
           <details class="section" open>
             <summary>1. Pengambilan Foto &amp; Format</summary>
             <div class="section-body">
@@ -1530,9 +1559,159 @@ HTML_PAGE = r"""<!DOCTYPE html>
         if (data.disk) {
           $("diskBadge").textContent = `SD Bebas: ${data.disk.free_gb} GB`;
         }
+        if (data.tuning) {
+          updateAlscTuningUi(data.tuning);
+        }
         if (data.esp32) updateEspStatusUi(data.esp32);
       } catch (e) {
         // Abaikan error polling sementara saat kamera reconfigure
+      }
+    }
+
+    function updateAlscTuningUi(tuning) {
+      const pill = $("alscStatusPill");
+      pill.className = "pill";
+      if (tuning.active) {
+        const meta = tuning.meta || {};
+        const gs = Array.isArray(meta.grid_size) ? `${meta.grid_size[0]}x${meta.grid_size[1]}` : "ALSC";
+        const tgt = meta.target ? String(meta.target).toUpperCase() : "ISP";
+        pill.textContent = `Terkalibrasi (${gs} ${tgt})`;
+        pill.classList.add("ok");
+        if (!$("alscDiagKv").dataset.manualCheck) {
+          const rows = [["File Tuning", tuning.active_file || "camera_tuning_custom.json"]];
+          if (meta.calibrated_at) rows.push(["Waktu Kalibrasi", String(meta.calibrated_at).replace("T", " ")]);
+          if (meta.mode) rows.push(["Mode ALSC", meta.mode === "static_colorimetry" ? "Statis (Kolorimetri)" : meta.mode]);
+          const rm = meta.raw_metrics || {};
+          if (rm.rg_edge_shift_before_pct != null) {
+            rows.push(["Koreksi R/G Tepi", `${rm.rg_edge_shift_before_pct > 0 ? "+" : ""}${rm.rg_edge_shift_before_pct}% -> ${rm.rg_edge_shift_predicted_after_pct}%`]);
+          }
+          setKv($("alscDiagKv"), rows);
+        }
+      } else {
+        pill.textContent = "Default Sistem";
+        pill.classList.add("warn");
+        if (!$("alscDiagKv").dataset.manualCheck) {
+          setKv($("alscDiagKv"), [
+            ["Status", "Belum dikalibrasi (tuning bawaan lensa resmi)"],
+          ]);
+        }
+      }
+    }
+
+    async function waitForServerBackAndReloadStream() {
+      const deadline = Date.now() + 20000;
+      await new Promise((r) => setTimeout(r, 2200));
+      while (Date.now() < deadline) {
+        try {
+          const data = await api("/api/status");
+          if (data && data.camera_info) {
+            const stamp = Date.now();
+            if ($("tab-camera").classList.contains("active")) {
+              $("liveStream").src = `/stream.mjpg?t=${stamp}`;
+            }
+            if ($("tab-control").classList.contains("active")) {
+              $("miniStream").src = `/stream.mjpg?t=${stamp}`;
+            }
+            delete $("alscDiagKv").dataset.manualCheck;
+            hydrateConfig(data.config, data.camera_info, data.limits);
+            if (data.tuning) updateAlscTuningUi(data.tuning);
+            showToast("ISP kamera berhasil dimuat ulang dengan kalibrasi baru!");
+            return;
+          }
+        } catch (e) {
+          // Tunggu server selesai restart
+        }
+        await new Promise((r) => setTimeout(r, 700));
+      }
+      showToast("Server sedang restart — silakan muat ulang halaman jika stream belum tampil.");
+    }
+
+    async function runAlscUniformityCheck() {
+      const btn = $("btnCheckAlsc");
+      btn.disabled = true;
+      try {
+        const res = await api("/api/calibrate/lens-shading/check");
+        const u = res.uniformity;
+        $("alscDiagKv").dataset.manualCheck = "1";
+        setKv($("alscDiagKv"), [
+          ["RGB Tengah", u.center_rgb.join(", ")],
+          ["RGB Rata2 Tepi", u.edge_mean_rgb.join(", ")],
+          ["Pergeseran R/G", `${u.rg_edge_vs_center_pct > 0 ? "+" : ""}${u.rg_edge_vs_center_pct}%`],
+          ["Indeks Pink Tepi", `${u.pink_cast_edge_pct > 0 ? "+" : ""}${u.pink_cast_edge_pct}%`],
+          ["Kecerahan Tepi", `${u.edge_brightness_pct}% dari tengah`],
+          ["Evaluasi", u.verdict],
+        ]);
+        showToast(`Evaluasi tepi: ${u.verdict} (pink ${u.pink_cast_edge_pct > 0 ? "+" : ""}${u.pink_cast_edge_pct}%)`);
+      } catch (err) {
+        showToast(`Gagal cek keseragaman: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function runAlscCalibration() {
+      if (
+        !confirm(
+          "Pastikan KERTAS PUTIH MATTE polos memenuhi seluruh pandangan kamera dengan lampu menyala merata.\n\n" +
+            "Proses kalibrasi mengambil 5 frame RAW Bayer dan akan me-restart stream kamera (~3 detik) agar tuning ISP Pi 5 aktif.\n\nLanjutkan kalibrasi?"
+        )
+      ) {
+        return;
+      }
+      const btn = $("btnCalAlsc");
+      btn.disabled = true;
+      btn.textContent = "Mengkalibrasi RAW Bayer...";
+      try {
+        const lumStrength = parseFloat($("alscLumStrength").value);
+        const adaptive = !$("alscStaticMode").checked;
+        const res = await api("/api/calibrate/lens-shading", {
+          method: "POST",
+          body: JSON.stringify({
+            luminance_strength: lumStrength,
+            adaptive,
+            num_frames: 5,
+          }),
+        });
+        const rm = res.raw_metrics || {};
+        $("alscDiagKv").dataset.manualCheck = "1";
+        setKv($("alscDiagKv"), [
+          ["File Tersimpan", res.tuning_file || "camera_tuning_custom.json"],
+          ["Grid ALSC", Array.isArray(res.grid_size) ? `${res.grid_size[0]} x ${res.grid_size[1]}` : "-"],
+          ["Level RAW Putih", rm.peak_level_pct != null ? `${rm.peak_level_pct}% (clip ${rm.clipped_pct}%)` : "-"],
+          ["R/G Tepi (RAW)", rm.rg_edge_shift_before_pct != null ? `${rm.rg_edge_shift_before_pct}% -> ${rm.rg_edge_shift_predicted_after_pct}%` : "-"],
+          ["Status", res.restarting ? "Memuat ulang ISP kamera (~3 dtk)..." : "Aktif (Simulasi)"],
+        ]);
+        if (res.restarting) {
+          showToast("Kalibrasi berhasil! Memuat ulang ISP kamera (~3 detik)...");
+          await waitForServerBackAndReloadStream();
+        } else {
+          showToast("Kalibrasi lens shading berhasil diterapkan!");
+          refreshStatus(false);
+        }
+      } catch (err) {
+        showToast(`Kalibrasi gagal: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Kalibrasi dari Kertas Putih";
+      }
+    }
+
+    async function resetAlscCalibration() {
+      if (!confirm("Hapus kalibrasi lens shading kustom dan kembali ke tuning bawaan Raspberry Pi?")) {
+        return;
+      }
+      try {
+        const res = await api("/api/calibrate/lens-shading/reset", { method: "POST", body: "{}" });
+        delete $("alscDiagKv").dataset.manualCheck;
+        if (res.restarting) {
+          showToast("Tuning direset ke default! Memuat ulang ISP kamera (~3 detik)...");
+          await waitForServerBackAndReloadStream();
+        } else {
+          showToast("Tuning dikembalikan ke default sistem.");
+          refreshStatus(false);
+        }
+      } catch (err) {
+        showToast(`Gagal reset tuning: ${err.message}`);
       }
     }
 
@@ -2011,6 +2190,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
     $("btnShutdownPi").addEventListener("click", () => requestSystemPower("shutdown"));
     $("btnRebootPi").addEventListener("click", () => requestSystemPower("reboot"));
 
+    $("alscLumStrength").addEventListener("input", () => {
+      $("alscLumStrengthVal").textContent = Number($("alscLumStrength").value).toFixed(2);
+    });
+    $("btnCalAlsc").addEventListener("click", runAlscCalibration);
+    $("btnCheckAlsc").addEventListener("click", runAlscUniformityCheck);
+    $("btnResetAlsc").addEventListener("click", resetAlscCalibration);
+
     document.addEventListener("keydown", (e) => {
       if (
         e.code === "Space" &&
@@ -2214,6 +2400,7 @@ def make_handler(
     coordinator: Optional[CaptureCoordinator] = None,
     serial_bridge: Optional[Esp32SerialBridge] = None,
     data_store: Optional[DataStore] = None,
+    restart_callback: Optional[Callable[[], None]] = None,
 ) -> type[BaseHTTPRequestHandler]:
     active_store = data_store or (coordinator.data_store if coordinator else None) or DataStore(
         controller.config.output_dir
@@ -2361,6 +2548,20 @@ def make_handler(
                 self._send_json({"photos": controller.list_captures(limit=40)})
                 return
 
+            if path == "/api/calibrate/lens-shading/check":
+                try:
+                    uniformity = controller.check_color_uniformity()
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "tuning": controller.get_tuning_status(),
+                            "uniformity": uniformity,
+                        }
+                    )
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+
             if path.startswith("/captures/"):
                 fname = urllib.parse.unquote(path[len("/captures/") :])
                 target = controller.resolve_capture_path(fname)
@@ -2476,6 +2677,30 @@ def make_handler(
                 if path == "/api/config/reset":
                     reset_cfg = controller.reset_defaults()
                     self._send_json({"ok": True, "config": reset_cfg})
+                    return
+
+                if path == "/api/calibrate/lens-shading":
+                    res = controller.calibrate_lens_shading(
+                        luminance_strength=float(body.get("luminance_strength", 0.85)),
+                        adaptive=bool(body.get("adaptive", False)),
+                        num_frames=int(body.get("num_frames", 5)),
+                        max_lum_gain=float(body.get("max_lum_gain", 3.5)),
+                        smooth=bool(body.get("smooth", True)),
+                    )
+                    will_restart = bool(res.get("requires_restart") and restart_callback is not None)
+                    res["restarting"] = will_restart
+                    self._send_json(res)
+                    if will_restart and restart_callback is not None:
+                        restart_callback()
+                    return
+
+                if path == "/api/calibrate/lens-shading/reset":
+                    res = controller.reset_lens_shading()
+                    will_restart = bool(res.get("requires_restart") and restart_callback is not None)
+                    res["restarting"] = will_restart
+                    self._send_json(res)
+                    if will_restart and restart_callback is not None:
+                        restart_callback()
                     return
 
                 if path == "/api/system/sync-time":
@@ -2628,6 +2853,11 @@ def parse_args() -> argparse.Namespace:
         help="Baudrate USB Serial ESP32-S3 (default: 115200)",
     )
     parser.add_argument(
+        "--tuning-file",
+        default=None,
+        help="File tuning libcamera JSON ('auto', 'default', atau path file .json)",
+    )
+    parser.add_argument(
         "--mock",
         action="store_true",
         help="Jalankan mode simulasi tanpa kamera fisik (untuk testing/preview)",
@@ -2642,6 +2872,8 @@ def main() -> None:
         cfg.camera_index = args.camera
     if args.out_dir is not None:
         cfg.output_dir = args.out_dir
+    if args.tuning_file is not None:
+        cfg.tuning_file = args.tuning_file
 
     controller = CameraController(config=cfg, config_path=args.config, mock=args.mock)
     controller.start(start_grabber=True)
@@ -2651,16 +2883,49 @@ def main() -> None:
     serial_bridge = Esp32SerialBridge(coordinator, port=args.serial, baudrate=args.baud)
     serial_bridge.start()
 
+    restart_event = threading.Event()
+    server_holder: Dict[str, Any] = {}
+
+    def _request_clean_restart() -> None:
+        if restart_event.is_set():
+            return
+        restart_event.set()
+
+        def _trigger_shutdown() -> None:
+            time.sleep(0.8)
+            srv = server_holder.get("server")
+            if srv is not None:
+                try:
+                    srv.shutdown()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_trigger_shutdown, name="IspReloadTrigger", daemon=True).start()
+
     server = ThreadingHTTPServer(
         (args.host, args.port),
-        make_handler(controller, coordinator, serial_bridge, data_store),
+        make_handler(
+            controller,
+            coordinator,
+            serial_bridge,
+            data_store,
+            restart_callback=_request_clean_restart,
+        ),
     )
     server.daemon_threads = True
+    server_holder["server"] = server
 
     local_ip = get_local_ip()
+    tuning_st = controller.get_tuning_status()
+    tuning_label = (
+        f"TERKALIBRASI ({tuning_st['active_file']})"
+        if tuning_st["active"]
+        else "default sistem"
+    )
     print("=" * 68)
     print("  FreshScan Colorimetry Web Control Panel AKTIF (Standalone Offline)")
     print(f"  Sensor     : {controller.camera_info['model']}")
+    print(f"  Tuning ISP : {tuning_label}")
     print(f"  Lokal Pi   : http://localhost:{args.port}")
     print(f"  Jaringan   : http://{local_ip}:{args.port}  (AP: http://192.168.4.1:{args.port})")
     print(f"  USB Serial : {args.serial} @ {args.baud} baud")
@@ -2678,6 +2943,13 @@ def main() -> None:
         server.server_close()
         controller.stop()
         print("Kamera & database ditutup dengan aman.")
+
+    if restart_event.is_set():
+        print("Memuat ulang proses FreshScan agar tuning ISP baru aktif...")
+        sys.stdout.flush()
+        sys.stderr.flush()
+        time.sleep(0.3)
+        os.execv(sys.executable, [sys.executable, *sys.argv])
 
 
 if __name__ == "__main__":
